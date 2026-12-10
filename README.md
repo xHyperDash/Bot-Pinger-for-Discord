@@ -1,0 +1,113 @@
+# Bot Contador de Palabras para Discord
+
+Bot de Discord en Python que cuenta automáticamente cuántas veces los miembros de un servidor dicen una palabra específica (configurada exclusivamente por el dueño del bot en `.env`) y guarda los conteos de forma persistente en **SQLite**.
+
+## Estructura del proyecto
+
+```text
+.
+├── .env.example          # Plantilla de variables de entorno
+├── .gitignore
+├── Dockerfile            # Contenedor listo para VPS / Oracle Cloud
+├── README.md
+├── requirements.txt
+├── src/
+│   ├── __init__.py
+│   ├── bot.py            # Cliente Discord y comandos (/top, /total, /conteo, /ayuda)
+│   ├── config.py         # Carga y validación de configuración desde .env
+│   ├── counter.py        # Detección exacta de palabra (ignora mayúsculas y tildes opcionalmente)
+│   ├── database.py       # Persistencia en SQLite (modo WAL, consultas por servidor y usuario)
+│   └── main.py           # Punto de entrada
+└── tests/
+    ├── test_counter.py
+    └── test_database.py
+```
+
+## Comandos disponibles
+
+Todos los comandos funcionan tanto como **Slash Commands** (`/`) como con **prefijo** (`!` por defecto):
+
+- `/top [cantidad]` o `!top [cantidad]`: muestra el ranking de usuarios que más han dicho la palabra y el total acumulado en el servidor.
+- `/conteo [usuario]` o `!conteo [@usuario]`: sin usuario muestra el total general del servidor; pasando un usuario muestra cuántas veces lo dijo y su porcentaje sobre el total.
+- `/total` o `!total`: alias rápido para consultar el total general del servidor.
+- `/escanear [canal]` o `!escanear [#canal]`: *(exclusivo para IDs en `OWNER_IDS`)* recorre el historial de mensajes del servidor o de un canal específico sin duplicar conteos.
+- `/ayuda` o `!ayuda`: lista los comandos disponibles.
+
+> La palabra objetivo (`TARGET_WORD`) solo se define en `.env`; ningún usuario puede modificarla desde Discord.
+
+## Configuración
+
+1. Crea un archivo `.env` a partir de `.env.example`:
+   ```bash
+   cp .env.example .env
+   ```
+2. Completa al menos `DISCORD_TOKEN` y `TARGET_WORD` (y `OWNER_IDS` si quieres usar `/escanear`).
+3. En el **Discord Developer Portal**, activa el intent **Message Content Intent** (`Bot -> Privileged Gateway Intents -> Message Content Intent`).
+4. Asegúrate de que el rol del bot tenga el permiso **Leer el historial de mensajes** (*Read Message History*) si usarás `/escanear`.
+
+## Ejecución local
+
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+python -m src.main
+```
+
+Para ejecutar las pruebas unitarias:
+
+```bash
+python -m unittest discover -s tests
+```
+
+## Despliegue en Oracle Cloud (Recomendado para SQLite)
+
+Oracle Cloud (**Always Free** VM Ubuntu/Oracle Linux) es ideal para este proyecto porque ofrece almacenamiento en disco persistente donde la base de datos SQLite (`data/word_counts.db`) se conserva entre reinicios, a diferencia de plataformas efímeras gratuitas (como Render Free) que borran los archivos locales al reiniciar el contenedor.
+
+### Opción A: Con `systemd` (Ubuntu/Debian en Oracle Cloud)
+
+1. Clona el repositorio en la VM y configura `.env`:
+   ```bash
+   sudo apt update && sudo apt install -y python3-venv python3-pip
+   python3 -m venv venv
+   source venv/bin/activate
+   pip install -r requirements.txt
+   cp .env.example .env
+   nano .env
+   ```
+2. Crea el servicio `/etc/systemd/system/discord-word-counter.service`:
+   ```ini
+   [Unit]
+   Description=Discord Word Counter Bot
+   After=network-online.target
+   Wants=network-online.target
+
+   [Service]
+   Type=simple
+   User=ubuntu
+   WorkingDirectory=/home/ubuntu/Bot-Pinger-for-Discord
+   ExecStart=/home/ubuntu/Bot-Pinger-for-Discord/venv/bin/python -m src.main
+   Restart=always
+   RestartSec=5
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+3. Activa e inicia el servicio:
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now discord-word-counter
+   sudo journalctl -u discord-word-counter -f
+   ```
+
+### Opción B: Con Docker (manteniendo SQLite persistente en volumen)
+
+```bash
+docker build -t discord-word-counter .
+docker run -d \
+  --name discord-word-counter \
+  --restart unless-stopped \
+  --env-file .env \
+  -v "$(pwd)/data:/app/data" \
+  discord-word-counter
+```

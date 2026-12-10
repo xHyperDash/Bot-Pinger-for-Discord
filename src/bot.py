@@ -1,0 +1,536 @@
+"""Discord bot implementation for counting a fixed target word."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict
+import logging
+import time
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from src.config import BotConfig
+from src.counter import WordCounter
+from src.database import WordCountDatabase
+
+logger = logging.getLogger(__name__)
+
+_MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
+
+
+def _format_rank_badge(position: int) -> str:
+    return _MEDALS.get(position, f"`#{position}`")
+
+
+class WordCounterBot(commands.Bot):
+    """Discord bot that tracks occurrences of a configured word per user and guild."""
+
+    def __init__(self, config: BotConfig, db: WordCountDatabase, counter: WordCounter) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+
+        super().__init__(
+            command_prefix=config.command_prefix,
+            intents=intents,
+            help_command=None,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        self.config = config
+        self.db = db
+        self.counter = counter
+        self._scanning_guilds: set[int] = set()
+        self._register_commands()
+        self._command_names = self._collect_command_names()
+
+    def _collect_command_names(self) -> set[str]:
+        names: set[str] = set()
+        for cmd in self.commands:
+            names.add(cmd.name.casefold())
+            for alias in cmd.aliases:
+                names.add(alias.casefold())
+        return names
+
+    def _is_prefix_command_text(self, content: str) -> bool:
+        prefix = self.config.command_prefix
+        if not content.startswith(prefix):
+            return False
+        rest = content[len(prefix):].lstrip()
+        if not rest:
+            return False
+        first_token = rest.split(maxsplit=1)[0].casefold()
+        return first_token in self._command_names
+
+    async def setup_hook(self) -> None:
+        try:
+            synced = await self.tree.sync()
+            logger.info("Comandos slash sincronizados: %d", len(synced))
+        except discord.HTTPException as exc:
+            logger.warning("No se pudieron sincronizar los comandos slash: %s", exc)
+
+    async def on_ready(self) -> None:
+        assert self.user is not None
+        logger.info("Bot conectado como %s (ID: %s)", self.user, self.user.id)
+        logger.info(
+            "Contando la palabra configurada en %d servidor(es).",
+            len(self.guilds),
+        )
+
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot or message.guild is None:
+            return
+
+        ctx = await self.get_context(message)
+        if ctx.valid:
+            await self.invoke(ctx)
+            return
+
+        if (
+            self.config.allowed_channel_ids
+            and message.channel.id not in self.config.allowed_channel_ids
+        ):
+            return
+
+        occurrences = self.counter.count_occurrences(message.content)
+        if occurrences > 0:
+            total_count = await asyncio.to_thread(
+                self.db.record_live_occurrence,
+                message.guild.id,
+                message.channel.id,
+                message.author.id,
+                self.counter.normalized_word,
+                occurrences,
+                message.id,
+            )
+            if total_count is not None:
+                reply = "Ya va 1 vez!" if total_count == 1 else f"Ya van {total_count} veces!"
+                try:
+                    await message.channel.send(reply)
+                except discord.HTTPException as exc:
+                    logger.warning(
+                        "No se pudo enviar el aviso de conteo en el canal %s: %s",
+                        message.channel.id,
+                        exc,
+                    )
+
+    async def _send_total_embed(self, ctx: commands.Context) -> None:
+        assert ctx.guild is not None
+        total_count, unique_speakers = await asyncio.gather(
+            asyncio.to_thread(
+                self.db.get_total_count,
+                ctx.guild.id,
+                self.counter.normalized_word,
+            ),
+            asyncio.to_thread(
+                self.db.get_unique_speakers_count,
+                ctx.guild.id,
+                self.counter.normalized_word,
+            ),
+        )
+
+        veces_label = "vez" if total_count == 1 else "veces"
+        personas_label = "persona" if unique_speakers == 1 else "personas"
+
+        embed = discord.Embed(
+            title=f"📊 Conteo total — \"{self.counter.raw_word}\"",
+            description=(
+                f"En **{ctx.guild.name}** se ha dicho **{total_count:,}** {veces_label} "
+                f"entre **{unique_speakers:,}** {personas_label}."
+            ),
+            color=discord.Color.blurple(),
+        )
+        await ctx.send(embed=embed)
+
+    async def _resolve_display_name(self, guild: discord.Guild, user_id: int) -> str:
+        member = guild.get_member(user_id)
+        if member is not None:
+            return member.display_name
+
+        user = self.get_user(user_id)
+        if user is not None:
+            return user.display_name
+
+        try:
+            fetched = await self.fetch_user(user_id)
+            return fetched.display_name
+        except discord.HTTPException:
+            return f"Usuario ({user_id})"
+
+    def _register_commands(self) -> None:
+        @self.hybrid_command(
+            name="top",
+            description="Muestra el ranking de personas que más han dicho la palabra.",
+        )
+        @app_commands.describe(cantidad="Cantidad de usuarios a mostrar en el ranking (1-25)")
+        async def top_command(ctx: commands.Context, cantidad: int | None = None) -> None:
+            if ctx.guild is None:
+                await ctx.send("Este comando solo funciona dentro de un servidor.")
+                return
+
+            limit = self.config.top_limit if cantidad is None else max(1, min(cantidad, 25))
+            top_users, total_count = await asyncio.gather(
+                asyncio.to_thread(
+                    self.db.get_top_users,
+                    ctx.guild.id,
+                    self.counter.normalized_word,
+                    limit,
+                ),
+                asyncio.to_thread(
+                    self.db.get_total_count,
+                    ctx.guild.id,
+                    self.counter.normalized_word,
+                ),
+            )
+
+            if not top_users:
+                await ctx.send(
+                    f"Todavía nadie ha dicho **{self.counter.raw_word}** en este servidor."
+                )
+                return
+
+            names = await asyncio.gather(
+                *(self._resolve_display_name(ctx.guild, user_id) for user_id, _ in top_users)
+            )
+
+            lines: list[str] = []
+            for idx, ((user_id, count), display_name) in enumerate(zip(top_users, names), start=1):
+                badge = _format_rank_badge(idx)
+                veces_label = "vez" if count == 1 else "veces"
+                lines.append(
+                    f"{badge} **{discord.utils.escape_markdown(display_name)}** (<@{user_id}>) — **{count:,}** {veces_label}"
+                )
+
+            embed = discord.Embed(
+                title=f"🏆 Top {len(top_users)} — \"{self.counter.raw_word}\"",
+                description="\n".join(lines),
+                color=discord.Color.gold(),
+            )
+            embed.set_footer(
+                text=f"Total en {ctx.guild.name}: {total_count:,} veces"
+            )
+            await ctx.send(embed=embed)
+
+        @self.hybrid_command(
+            name="total",
+            description="Muestra cuántas veces se ha dicho la palabra en total en el servidor.",
+        )
+        async def total_command(ctx: commands.Context) -> None:
+            if ctx.guild is None:
+                await ctx.send("Este comando solo funciona dentro de un servidor.")
+                return
+
+            await self._send_total_embed(ctx)
+
+        @self.hybrid_command(
+            name="conteo",
+            description="Muestra el conteo general del servidor, o el de un usuario específico.",
+        )
+        @app_commands.describe(usuario="Usuario a consultar (opcional; si se omite muestra el total general)")
+        async def count_command(
+            ctx: commands.Context,
+            usuario: discord.Member | discord.User | None = None,
+        ) -> None:
+            if ctx.guild is None:
+                await ctx.send("Este comando solo funciona dentro de un servidor.")
+                return
+
+            if usuario is None:
+                await self._send_total_embed(ctx)
+                return
+
+            user_count, total_count = await asyncio.gather(
+                asyncio.to_thread(
+                    self.db.get_user_count,
+                    ctx.guild.id,
+                    usuario.id,
+                    self.counter.normalized_word,
+                ),
+                asyncio.to_thread(
+                    self.db.get_total_count,
+                    ctx.guild.id,
+                    self.counter.normalized_word,
+                ),
+            )
+
+            veces_label = "vez" if user_count == 1 else "veces"
+            share_pct = (user_count / total_count * 100) if total_count > 0 else 0.0
+
+            embed = discord.Embed(
+                title=f"💬 Conteo individual — \"{self.counter.raw_word}\"",
+                description=(
+                    f"**{discord.utils.escape_markdown(usuario.display_name)}** la ha dicho "
+                    f"**{user_count:,}** {veces_label}."
+                ),
+                color=discord.Color.green(),
+            )
+            if total_count > 0:
+                embed.set_footer(
+                    text=f"Representa el {share_pct:.1f}% del total del servidor ({total_count:,})."
+                )
+            await ctx.send(embed=embed)
+
+        @self.hybrid_command(
+            name="ayuda",
+            aliases=["help"],
+            description="Muestra los comandos disponibles del bot contador.",
+        )
+        async def help_command(ctx: commands.Context) -> None:
+            prefix = self.config.command_prefix
+            embed = discord.Embed(
+                title="📖 Comandos del Bot Contador",
+                description=(
+                    f"Palabra rastreada: **{self.counter.raw_word}**\n"
+                    f"Puedes usar comandos con `/` o con el prefijo `{prefix}`."
+                ),
+                color=discord.Color.teal(),
+            )
+            embed.add_field(
+                name=f"`/top` o `{prefix}top [cantidad]`",
+                value="Muestra el ranking de quienes más dicen la palabra y el total global.",
+                inline=False,
+            )
+            embed.add_field(
+                name=f"`/conteo` o `{prefix}conteo [@usuario]`",
+                value="Sin usuario muestra el total general del servidor; con usuario muestra su conteo individual.",
+                inline=False,
+            )
+            embed.add_field(
+                name=f"`/total` o `{prefix}total`",
+                value="Alias rápido para ver el total general del servidor.",
+                inline=False,
+            )
+            if ctx.author.id in self.config.owner_ids:
+                embed.add_field(
+                    name=f"`/escanear` o `{prefix}escanear [#canal]` *(solo dueño)*",
+                    value="Escanea el historial de mensajes del servidor o de un canal sin duplicar conteos.",
+                    inline=False,
+                )
+            await ctx.send(embed=embed)
+
+        @self.hybrid_command(
+            name="escanear",
+            description="Escanea el historial de mensajes (exclusivo para el dueño del bot).",
+        )
+        @app_commands.describe(canal="Canal específico a escanear (opcional; si se omite escanea todos)")
+        async def scan_command(
+            ctx: commands.Context,
+            canal: discord.TextChannel | None = None,
+        ) -> None:
+            if ctx.guild is None:
+                await ctx.send("Este comando solo funciona dentro de un servidor.")
+                return
+
+            if not self.config.owner_ids:
+                await ctx.send(
+                    "⚠️ No hay `OWNER_IDS` configurado en `.env`. Agrégalo para habilitar este comando.",
+                    ephemeral=True,
+                )
+                return
+
+            if ctx.author.id not in self.config.owner_ids:
+                await ctx.send(
+                    "❌ Este comando es exclusivo para el dueño del bot.",
+                    ephemeral=True,
+                )
+                return
+
+            if ctx.guild.id in self._scanning_guilds:
+                await ctx.send(
+                    "⏳ Ya hay un escaneo de historial en curso en este servidor.",
+                    ephemeral=True,
+                )
+                return
+
+            if (
+                canal is not None
+                and self.config.allowed_channel_ids
+                and canal.id not in self.config.allowed_channel_ids
+            ):
+                await ctx.send(
+                    "⚠️ Ese canal no está incluido en `ALLOWED_CHANNEL_IDS`.",
+                    ephemeral=True,
+                )
+                return
+
+            channels = (
+                [canal]
+                if canal is not None
+                else [
+                    ch
+                    for ch in ctx.guild.text_channels
+                    if not self.config.allowed_channel_ids
+                    or ch.id in self.config.allowed_channel_ids
+                ]
+            )
+
+            await ctx.defer()
+            self._scanning_guilds.add(ctx.guild.id)
+            started_at = time.monotonic()
+
+            scanned_channels = 0
+            already_scanned = 0
+            skipped_permissions = 0
+            total_messages = 0
+            total_occurrences = 0
+
+            status_msg = await ctx.send(
+                f"🔍 Iniciando escaneo de historial en **{len(channels)}** canal(es) para la palabra **{self.counter.raw_word}**..."
+            )
+
+            try:
+                last_progress_update = time.monotonic()
+                for index, target_channel in enumerate(channels, start=1):
+                    status, msgs, hits = await self._scan_channel_history(
+                        ctx.guild.id,
+                        target_channel,
+                    )
+                    if status == "escaneado":
+                        scanned_channels += 1
+                    elif status == "ya_escaneado":
+                        already_scanned += 1
+                    else:
+                        skipped_permissions += 1
+
+                    total_messages += msgs
+                    total_occurrences += hits
+
+                    now = time.monotonic()
+                    if now - last_progress_update >= 4.0 and index < len(channels):
+                        last_progress_update = now
+                        try:
+                            await status_msg.edit(
+                                content=(
+                                    f"🔍 Escaneando... ({index}/{len(channels)} canales) | "
+                                    f"Mensajes revisados: **{total_messages:,}** | "
+                                    f"Coincidencias: **{total_occurrences:,}**"
+                                )
+                            )
+                        except discord.HTTPException:
+                            pass
+
+                elapsed = time.monotonic() - started_at
+                embed = discord.Embed(
+                    title=f"✅ Escaneo de historial completado — \"{self.counter.raw_word}\"",
+                    color=discord.Color.green(),
+                )
+                embed.add_field(name="Canales escaneados", value=str(scanned_channels), inline=True)
+                embed.add_field(name="Ya escaneados antes", value=str(already_scanned), inline=True)
+                embed.add_field(name="Sin permisos", value=str(skipped_permissions), inline=True)
+                embed.add_field(name="Mensajes revisados", value=f"{total_messages:,}", inline=True)
+                embed.add_field(name="Apariciones sumadas", value=f"{total_occurrences:,}", inline=True)
+                embed.add_field(name="Duración", value=f"{elapsed:.1f} s", inline=True)
+                await status_msg.edit(content=None, embed=embed)
+            except Exception:
+                logger.exception("Error durante el escaneo del historial en guild %s", ctx.guild.id)
+                try:
+                    await status_msg.edit(
+                        content=(
+                            "❌ Ocurrió un error durante el escaneo. El progreso guardado hasta el último lote "
+                            "se conservó; puedes volver a ejecutar `/escanear` para continuar sin duplicar."
+                        )
+                    )
+                except discord.HTTPException:
+                    pass
+                raise
+            finally:
+                self._scanning_guilds.discard(ctx.guild.id)
+
+    async def _scan_channel_history(
+        self,
+        guild_id: int,
+        channel: discord.TextChannel,
+    ) -> tuple[str, int, int]:
+        me = channel.guild.me
+        if me is not None:
+            perms = channel.permissions_for(me)
+            if not (perms.view_channel and perms.read_message_history):
+                return "sin_permisos", 0, 0
+
+        default_anchor_id = discord.utils.time_snowflake(discord.utils.utcnow())
+        should_scan, before_id = await asyncio.to_thread(
+            self.db.prepare_channel_backfill,
+            guild_id,
+            channel.id,
+            self.counter.normalized_word,
+            default_anchor_id,
+        )
+        if not should_scan:
+            return "ya_escaneado", 0, 0
+
+        batch_counts: dict[int, int] = defaultdict(int)
+        batch_size = 0
+        oldest_msg_id: int | None = None
+        messages_scanned = 0
+        occurrences_found = 0
+
+        try:
+            async for msg in channel.history(
+                limit=None,
+                before=discord.Object(id=before_id),
+                oldest_first=False,
+            ):
+                messages_scanned += 1
+                batch_size += 1
+                oldest_msg_id = msg.id
+
+                if not msg.author.bot and msg.content and not self._is_prefix_command_text(msg.content):
+                    hits = self.counter.count_occurrences(msg.content)
+                    if hits > 0:
+                        batch_counts[msg.author.id] += hits
+                        occurrences_found += hits
+
+                if batch_size >= 500:
+                    await asyncio.to_thread(
+                        self.db.commit_backfill_batch,
+                        guild_id,
+                        channel.id,
+                        self.counter.normalized_word,
+                        dict(batch_counts),
+                        oldest_msg_id,
+                        False,
+                    )
+                    batch_counts.clear()
+                    batch_size = 0
+        except discord.Forbidden:
+            if batch_counts or oldest_msg_id is not None:
+                await asyncio.to_thread(
+                    self.db.commit_backfill_batch,
+                    guild_id,
+                    channel.id,
+                    self.counter.normalized_word,
+                    dict(batch_counts),
+                    oldest_msg_id,
+                    False,
+                )
+            return "sin_permisos", messages_scanned, occurrences_found
+
+        await asyncio.to_thread(
+            self.db.commit_backfill_batch,
+            guild_id,
+            channel.id,
+            self.counter.normalized_word,
+            dict(batch_counts),
+            oldest_msg_id,
+            True,
+        )
+        return "escaneado", messages_scanned, occurrences_found
+
+    async def on_command_error(
+        self,
+        ctx: commands.Context,
+        error: commands.CommandError,
+    ) -> None:
+        if isinstance(error, commands.CommandNotFound):
+            return
+        if isinstance(
+            error,
+            (commands.UserNotFound, commands.MemberNotFound, commands.ChannelNotFound),
+        ):
+            await ctx.send("❌ No encontré ese usuario o canal en el servidor.")
+            return
+        if isinstance(error, commands.BadArgument):
+            await ctx.send("❌ Argumento inválido. Usa `/ayuda` para ver el formato.")
+            return
+        logger.exception("Error inesperado ejecutando comando %s", ctx.command, exc_info=error)
+

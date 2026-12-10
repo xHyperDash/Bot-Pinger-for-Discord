@@ -1,4 +1,10 @@
 .env
-__pycache__
+__pycache__/
+*.py[cod]
 venv/
-config.json
+.venv/
+data/
+*.db
+*.db-shm
+*.db-wal
+.pytest_cache/
