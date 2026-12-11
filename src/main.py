@@ -23,7 +23,7 @@ def main() -> None:
     configure_logging()
     config = load_config()
     counter = WordCounter(
-        target_word=config.target_word,
+        target_words=config.target_words,
         ignore_accents=config.ignore_accents,
     )
     db = WordCountDatabase(config.db_path)

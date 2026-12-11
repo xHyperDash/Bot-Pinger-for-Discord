@@ -12,7 +12,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from src.config import BotConfig
-from src.counter import WordCounter
+from src.counter import WordCounter, crossed_milestone
 from src.database import WordCountDatabase
 
 logger = logging.getLogger(__name__)
@@ -104,15 +104,25 @@ class WordCounterBot(commands.Bot):
                 message.id,
             )
             if total_count is not None:
-                reply = "Ya va 1 vez!" if total_count == 1 else f"Ya van {total_count} veces!"
-                try:
-                    await message.channel.send(reply)
-                except discord.HTTPException as exc:
-                    logger.warning(
-                        "No se pudo enviar el aviso de conteo en el canal %s: %s",
-                        message.channel.id,
-                        exc,
+                milestone = crossed_milestone(
+                    total_count - occurrences,
+                    total_count,
+                    self.config.announce_every,
+                )
+                if milestone is not None:
+                    reply = (
+                        f"Ya van {total_count} veces!"
+                        if total_count == milestone
+                        else f"Ya van {total_count} veces! (hito de {milestone})"
                     )
+                    try:
+                        await message.channel.send(reply)
+                    except discord.HTTPException as exc:
+                        logger.warning(
+                            "No se pudo enviar el aviso de conteo en el canal %s: %s",
+                            message.channel.id,
+                            exc,
+                        )
 
     async def _send_total_embed(self, ctx: commands.Context) -> None:
         assert ctx.guild is not None

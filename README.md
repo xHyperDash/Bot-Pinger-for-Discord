@@ -1,6 +1,6 @@
 # Bot Contador de Palabras para Discord
 
-Bot de Discord en Python que cuenta automáticamente cuántas veces los miembros de un servidor dicen una palabra específica (configurada exclusivamente por el dueño del bot en `.env`) y guarda los conteos de forma persistente en **SQLite**.
+Bot de Discord en Python que cuenta automáticamente cuántas veces los miembros de un servidor dicen una o varias palabras objetivo (configuradas exclusivamente por el dueño del bot en `.env`) y guarda los conteos de forma persistente en **SQLite**. Cuando el conteo en vivo alcanza un múltiplo de `100` (`100`, `200`, `1100`, etc., configurable con `ANNOUNCE_EVERY`), el bot envía un aviso al canal.
 
 ## Estructura del proyecto
 
@@ -10,15 +10,17 @@ Bot de Discord en Python que cuenta automáticamente cuántas veces los miembros
 ├── .gitignore
 ├── Dockerfile            # Contenedor listo para VPS / Oracle Cloud
 ├── README.md
+├── main.py               # Punto de entrada para hosts que ejecutan `python main.py`
 ├── requirements.txt
 ├── src/
 │   ├── __init__.py
 │   ├── bot.py            # Cliente Discord y comandos (/top, /total, /conteo, /ayuda)
 │   ├── config.py         # Carga y validación de configuración desde .env
-│   ├── counter.py        # Detección exacta de palabra (ignora mayúsculas y tildes opcionalmente)
+│   ├── counter.py        # Detección de palabra (también dentro de otras; ignora mayúsculas y tildes opcionalmente)
 │   ├── database.py       # Persistencia en SQLite (modo WAL, consultas por servidor y usuario)
-│   └── main.py           # Punto de entrada
+│   └── main.py           # Lógica principal de arranque
 └── tests/
+    ├── test_config.py
     ├── test_counter.py
     └── test_database.py
 ```
@@ -33,7 +35,7 @@ Todos los comandos funcionan tanto como **Slash Commands** (`/`) como con **pref
 - `/escanear [canal]` o `!escanear [#canal]`: *(exclusivo para IDs en `OWNER_IDS`)* recorre el historial de mensajes del servidor o de un canal específico sin duplicar conteos.
 - `/ayuda` o `!ayuda`: lista los comandos disponibles.
 
-> La palabra objetivo (`TARGET_WORD`) solo se define en `.env`; ningún usuario puede modificarla desde Discord.
+> La(s) palabra(s) objetivo (`TARGET_WORD`, separadas por coma si son varias) solo se definen en `.env`; ningún usuario puede modificarlas desde Discord. La palabra se cuenta también cuando está pegada a otro texto (por ejemplo, `chamba` cuenta dentro de `michamba` o `chamba123`).
 
 ## Configuración
 
@@ -52,6 +54,7 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 python -m src.main
+# o también: python main.py
 ```
 
 Para ejecutar las pruebas unitarias:
@@ -60,9 +63,32 @@ Para ejecutar las pruebas unitarias:
 python -m unittest discover -s tests
 ```
 
-## Despliegue en Oracle Cloud (Recomendado para SQLite)
+## Despliegue gratis en Bot-Hosting.net (recomendado para empezar)
 
-Oracle Cloud (**Always Free** VM Ubuntu/Oracle Linux) es ideal para este proyecto porque ofrece almacenamiento en disco persistente donde la base de datos SQLite (`data/word_counts.db`) se conserva entre reinicios, a diferencia de plataformas efímeras gratuitas (como Render Free) que borran los archivos locales al reiniciar el contenedor.
+[Bot-Hosting.net](https://bot-hosting.net) ofrece un plan Free sin tarjeta con **256 MB de RAM**, **25% de CPU**, **512 MB de disco**, proceso 24/7 sin sleep y backups cada hora (24 h de historial). Es suficiente para este bot.
+
+> ⚠️ El plan Free exige **renovar manualmente cada 4 días** desde el panel; si no lo haces, el deployment puede detenerse.
+
+Pasos:
+
+1. Crea una cuenta y un nuevo deployment (importando el repositorio de GitHub o subiendo un ZIP del proyecto).
+2. En **Startup**, configura:
+   - **Entry file**: `main.py`
+   - **Python version**: `3.12`
+3. Agrega las variables de entorno en el panel (no subas el archivo `.env`):
+   - `DISCORD_TOKEN`
+   - `TARGET_WORD` (varias palabras separadas por coma)
+   - `COMMAND_PREFIX` (opcional, por defecto `!`)
+   - `OWNER_IDS` (para `/escanear`)
+   - `ANNOUNCE_EVERY`, `TOP_LIMIT`, `IGNORE_ACCENTS`, `ALLOWED_CHANNEL_IDS` (opcionales)
+4. Inicia el deployment y revisa la consola: debe instalar `requirements.txt`, crear `data/word_counts.db` y mostrar `Bot conectado como ...`.
+5. Descarga el archivo `data/word_counts.db` de vez en cuando como copia de seguridad.
+
+Si subes un ZIP, incluye `main.py`, `src/`, `requirements.txt`, `.env.example` y `README.md`; excluye `venv/`, `data/`, `.env`, `__pycache__` y `.git/`.
+
+## Despliegue en Oracle Cloud (alternativa con VPS)
+
+Oracle Cloud (**Always Free** VM Ubuntu/Oracle Linux) es una alternativa con más recursos y disco persistente, donde la base de datos SQLite (`data/word_counts.db`) se conserva entre reinicios, a diferencia de plataformas efímeras gratuitas (como Render Free) que borran los archivos locales al reiniciar el contenedor.
 
 ### Opción A: Con `systemd` (Ubuntu/Debian en Oracle Cloud)
 
