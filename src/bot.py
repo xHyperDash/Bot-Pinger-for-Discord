@@ -404,7 +404,6 @@ class WordCounterBot(commands.Bot):
             current_channel_name = ""
             live_messages = 0
             live_occurrences = 0
-            last_status_update = 0.0
 
             def build_status_text() -> str:
                 percentage = (
@@ -431,16 +430,17 @@ class WordCounterBot(commands.Bot):
             status_msg = await ctx.send(build_status_text())
 
             async def render_status() -> None:
-                nonlocal last_status_update
-                now = time.monotonic()
-                # Discord rate-limits message edits; update at most every 3 seconds.
-                if now - last_status_update < 3.0:
-                    return
-                last_status_update = now
                 try:
                     await status_msg.edit(content=build_status_text())
                 except discord.HTTPException:
                     pass
+
+            async def status_updater() -> None:
+                # Las ediciones van en segundo plano: si Discord responde 429, el
+                # reintento de discord.py no frena el escaneo. 10 s evita el límite.
+                while True:
+                    await asyncio.sleep(10.0)
+                    await render_status()
 
             async def on_channel_progress(
                 messages_scanned: int,
@@ -449,7 +449,18 @@ class WordCounterBot(commands.Bot):
                 nonlocal live_messages, live_occurrences
                 live_messages = messages_scanned
                 live_occurrences = occurrences_found
-                await render_status()
+
+            status_task = asyncio.create_task(status_updater())
+
+            async def stop_status_updater() -> None:
+                if not status_task.done():
+                    status_task.cancel()
+                try:
+                    await status_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("Error en el actualizador de progreso del escaneo")
 
             try:
                 for index, target_channel in enumerate(channels, start=1):
@@ -457,7 +468,6 @@ class WordCounterBot(commands.Bot):
                     current_channel_name = target_channel.name
                     live_messages = 0
                     live_occurrences = 0
-                    await render_status()
 
                     status, msgs, hits = await self._scan_channel_history(
                         ctx.guild.id,
@@ -476,8 +486,8 @@ class WordCounterBot(commands.Bot):
                     total_occurrences += hits
                     live_messages = 0
                     live_occurrences = 0
-                    await render_status()
 
+                await stop_status_updater()
                 elapsed = time.monotonic() - started_at
                 embed = discord.Embed(
                     title=f"✅ Escaneo de historial completado — \"{self.counter.raw_word}\"",
@@ -491,6 +501,7 @@ class WordCounterBot(commands.Bot):
                 embed.add_field(name="Duración", value=f"{elapsed:.1f} s", inline=True)
                 await status_msg.edit(content=None, embed=embed)
             except Exception:
+                await stop_status_updater()
                 logger.exception("Error durante el escaneo del historial en guild %s", ctx.guild.id)
                 try:
                     await status_msg.edit(
@@ -503,6 +514,7 @@ class WordCounterBot(commands.Bot):
                     pass
                 raise
             finally:
+                await stop_status_updater()
                 self._scanning_guilds.discard(ctx.guild.id)
 
     async def _scan_channel_history(
