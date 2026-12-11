@@ -33,6 +33,7 @@ Todos los comandos funcionan tanto como **Slash Commands** (`/`) como con **pref
 - `/conteo [usuario]` o `!conteo [@usuario]`: sin usuario muestra el total general del servidor; pasando un usuario muestra cuántas veces lo dijo y su porcentaje sobre el total.
 - `/total` o `!total`: alias rápido para consultar el total general del servidor.
 - `/escanear [canal]` o `!escanear [#canal]`: *(exclusivo para IDs en `OWNER_IDS`)* recorre el historial de mensajes del servidor o de un canal específico sin duplicar conteos. Muestra el avance en el mismo mensaje con barra de progreso, mensajes revisados, coincidencias y el canal actual.
+- `/detener` o `!detener`: *(exclusivo para IDs en `OWNER_IDS`)* detiene el escaneo de historial en curso y guarda el progreso del lote actual para poder continuarlo después.
 - `/ayuda` o `!ayuda`: lista los comandos disponibles.
 
 > La(s) palabra(s) objetivo (`TARGET_WORD`, separadas por coma si son varias) solo se definen en `.env`; ningún usuario puede modificarlas desde Discord. La palabra se cuenta también cuando está pegada a otro texto (por ejemplo, `chamba` cuenta dentro de `michamba` o `chamba123`).

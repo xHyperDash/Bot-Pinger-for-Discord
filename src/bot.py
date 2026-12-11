@@ -55,6 +55,7 @@ class WordCounterBot(commands.Bot):
         self.db = db
         self.counter = counter
         self._scanning_guilds: set[int] = set()
+        self._scan_stop_events: dict[int, asyncio.Event] = {}
         self._register_commands()
         self._command_names = self._collect_command_names()
 
@@ -327,7 +328,12 @@ class WordCounterBot(commands.Bot):
             if ctx.author.id in self.config.owner_ids:
                 embed.add_field(
                     name=f"`/escanear` o `{prefix}escanear [#canal]` *(solo dueño)*",
-                    value="Escanea el historial de mensajes del servidor o de un canal sin duplicar conteos.",
+                    value="Escanea el historial de mensajes del servidor o de un canal sin duplicar conteos y muestra el progreso.",
+                    inline=False,
+                )
+                embed.add_field(
+                    name=f"`/detener` o `{prefix}detener` *(solo dueño)*",
+                    value="Detiene el escaneo de historial en curso sin perder el progreso ya guardado.",
                     inline=False,
                 )
             await ctx.send(embed=embed)
@@ -389,6 +395,8 @@ class WordCounterBot(commands.Bot):
             )
 
             await ctx.defer()
+            stop_event = asyncio.Event()
+            self._scan_stop_events[ctx.guild.id] = stop_event
             self._scanning_guilds.add(ctx.guild.id)
             started_at = time.monotonic()
 
@@ -397,6 +405,7 @@ class WordCounterBot(commands.Bot):
             skipped_permissions = 0
             total_messages = 0
             total_occurrences = 0
+            cancelled = False
 
             total_channels = len(channels)
             completed_channels = 0
@@ -427,7 +436,12 @@ class WordCounterBot(commands.Bot):
                     )
                 return "\n".join(lines)
 
-            status_msg = await ctx.send(build_status_text())
+            try:
+                status_msg = await ctx.send(build_status_text())
+            except Exception:
+                self._scan_stop_events.pop(ctx.guild.id, None)
+                self._scanning_guilds.discard(ctx.guild.id)
+                raise
 
             async def render_status() -> None:
                 try:
@@ -464,6 +478,10 @@ class WordCounterBot(commands.Bot):
 
             try:
                 for index, target_channel in enumerate(channels, start=1):
+                    if stop_event.is_set():
+                        cancelled = True
+                        break
+
                     current_channel_index = index
                     current_channel_name = target_channel.name
                     live_messages = 0
@@ -473,7 +491,16 @@ class WordCounterBot(commands.Bot):
                         ctx.guild.id,
                         target_channel,
                         progress=on_channel_progress,
+                        stop_event=stop_event,
                     )
+                    total_messages += msgs
+                    total_occurrences += hits
+                    live_messages = 0
+                    live_occurrences = 0
+
+                    if status == "cancelado":
+                        cancelled = True
+                        break
                     if status == "escaneado":
                         scanned_channels += 1
                     elif status == "ya_escaneado":
@@ -482,17 +509,16 @@ class WordCounterBot(commands.Bot):
                         skipped_permissions += 1
 
                     completed_channels += 1
-                    total_messages += msgs
-                    total_occurrences += hits
-                    live_messages = 0
-                    live_occurrences = 0
 
                 await stop_status_updater()
                 elapsed = time.monotonic() - started_at
-                embed = discord.Embed(
-                    title=f"✅ Escaneo de historial completado — \"{self.counter.raw_word}\"",
-                    color=discord.Color.green(),
-                )
+                if cancelled:
+                    title = f"⏹️ Escaneo cancelado — \"{self.counter.raw_word}\""
+                    color = discord.Color.orange()
+                else:
+                    title = f"✅ Escaneo de historial completado — \"{self.counter.raw_word}\""
+                    color = discord.Color.green()
+                embed = discord.Embed(title=title, color=color)
                 embed.add_field(name="Canales escaneados", value=str(scanned_channels), inline=True)
                 embed.add_field(name="Ya escaneados antes", value=str(already_scanned), inline=True)
                 embed.add_field(name="Sin permisos", value=str(skipped_permissions), inline=True)
@@ -515,14 +541,49 @@ class WordCounterBot(commands.Bot):
                 raise
             finally:
                 await stop_status_updater()
+                self._scan_stop_events.pop(ctx.guild.id, None)
                 self._scanning_guilds.discard(ctx.guild.id)
+
+        @self.hybrid_command(
+            name="detener",
+            aliases=["stopscan"],
+            description="Detiene el escaneo de historial en curso (exclusivo para el dueño del bot).",
+        )
+        async def stop_scan_command(ctx: commands.Context) -> None:
+            if ctx.guild is None:
+                await ctx.send("Este comando solo funciona dentro de un servidor.")
+                return
+
+            if not self.config.owner_ids:
+                await ctx.send(
+                    "⚠️ No hay `OWNER_IDS` configurado en `.env`. Agrégalo para habilitar este comando."
+                )
+                return
+
+            if ctx.author.id not in self.config.owner_ids:
+                await ctx.send("❌ Este comando es exclusivo para el dueño del bot.")
+                return
+
+            stop_event = self._scan_stop_events.get(ctx.guild.id)
+            if stop_event is None:
+                await ctx.send("ℹ️ No hay ningún escaneo en curso en este servidor.")
+                return
+
+            stop_event.set()
+            await ctx.send(
+                "⏹️ Deteniendo el escaneo... Se guardará el progreso del lote actual y se detendrá en breve."
+            )
 
     async def _scan_channel_history(
         self,
         guild_id: int,
         channel: discord.TextChannel,
         progress: ProgressCallback | None = None,
+        stop_event: asyncio.Event | None = None,
     ) -> tuple[str, int, int]:
+        if stop_event is not None and stop_event.is_set():
+            return "cancelado", 0, 0
+
         me = channel.guild.me
         if me is not None:
             perms = channel.permissions_for(me)
@@ -540,6 +601,9 @@ class WordCounterBot(commands.Bot):
         if not should_scan:
             return "ya_escaneado", 0, 0
 
+        if stop_event is not None and stop_event.is_set():
+            return "cancelado", 0, 0
+
         batch_counts: dict[int, int] = defaultdict(int)
         batch_size = 0
         oldest_msg_id: int | None = None
@@ -552,6 +616,19 @@ class WordCounterBot(commands.Bot):
                 before=discord.Object(id=before_id),
                 oldest_first=False,
             ):
+                if stop_event is not None and stop_event.is_set():
+                    if batch_counts or oldest_msg_id is not None:
+                        await asyncio.to_thread(
+                            self.db.commit_backfill_batch,
+                            guild_id,
+                            channel.id,
+                            self.counter.normalized_word,
+                            dict(batch_counts),
+                            oldest_msg_id,
+                            False,
+                        )
+                    return "cancelado", messages_scanned, occurrences_found
+
                 messages_scanned += 1
                 batch_size += 1
                 oldest_msg_id = msg.id
