@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 import logging
 import time
 
@@ -18,6 +19,19 @@ from src.database import WordCountDatabase
 logger = logging.getLogger(__name__)
 
 _MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
+
+# Callback used while scanning a channel: receives the messages scanned and the
+# occurrences found so far in that channel.
+ProgressCallback = Callable[[int, int], Awaitable[None]]
+
+
+def _format_progress_bar(current: int, total: int, width: int = 20) -> str:
+    """Render a text progress bar such as ``████░░░░`` for the given ratio."""
+    if total <= 0:
+        return "░" * width
+    ratio = min(max(current / total, 0.0), 1.0)
+    filled = int(ratio * width)
+    return "█" * filled + "░" * (width - filled)
 
 
 def _format_rank_badge(position: int) -> str:
@@ -384,16 +398,71 @@ class WordCounterBot(commands.Bot):
             total_messages = 0
             total_occurrences = 0
 
-            status_msg = await ctx.send(
-                f"🔍 Iniciando escaneo de historial en **{len(channels)}** canal(es) para la palabra **{self.counter.raw_word}**..."
-            )
+            total_channels = len(channels)
+            completed_channels = 0
+            current_channel_index = 0
+            current_channel_name = ""
+            live_messages = 0
+            live_occurrences = 0
+            last_status_update = 0.0
+
+            def build_status_text() -> str:
+                percentage = (
+                    completed_channels / total_channels * 100
+                    if total_channels
+                    else 100.0
+                )
+                bar = _format_progress_bar(completed_channels, total_channels)
+                lines = [
+                    f"🔍 **Escaneando historial** — palabra **{self.counter.raw_word}**",
+                    f"`{bar}` **{completed_channels}/{total_channels}** canales ({percentage:.0f}%)",
+                    (
+                        f"📄 Mensajes revisados: **{total_messages + live_messages:,}**"
+                        f" · 🎯 Coincidencias: **{total_occurrences + live_occurrences:,}**"
+                    ),
+                ]
+                if current_channel_name:
+                    lines.append(
+                        f"📺 Canal actual: **#{current_channel_name}** "
+                        f"({current_channel_index}/{total_channels})"
+                    )
+                return "\n".join(lines)
+
+            status_msg = await ctx.send(build_status_text())
+
+            async def render_status() -> None:
+                nonlocal last_status_update
+                now = time.monotonic()
+                # Discord rate-limits message edits; update at most every 3 seconds.
+                if now - last_status_update < 3.0:
+                    return
+                last_status_update = now
+                try:
+                    await status_msg.edit(content=build_status_text())
+                except discord.HTTPException:
+                    pass
+
+            async def on_channel_progress(
+                messages_scanned: int,
+                occurrences_found: int,
+            ) -> None:
+                nonlocal live_messages, live_occurrences
+                live_messages = messages_scanned
+                live_occurrences = occurrences_found
+                await render_status()
 
             try:
-                last_progress_update = time.monotonic()
                 for index, target_channel in enumerate(channels, start=1):
+                    current_channel_index = index
+                    current_channel_name = target_channel.name
+                    live_messages = 0
+                    live_occurrences = 0
+                    await render_status()
+
                     status, msgs, hits = await self._scan_channel_history(
                         ctx.guild.id,
                         target_channel,
+                        progress=on_channel_progress,
                     )
                     if status == "escaneado":
                         scanned_channels += 1
@@ -402,22 +471,12 @@ class WordCounterBot(commands.Bot):
                     else:
                         skipped_permissions += 1
 
+                    completed_channels += 1
                     total_messages += msgs
                     total_occurrences += hits
-
-                    now = time.monotonic()
-                    if now - last_progress_update >= 4.0 and index < len(channels):
-                        last_progress_update = now
-                        try:
-                            await status_msg.edit(
-                                content=(
-                                    f"🔍 Escaneando... ({index}/{len(channels)} canales) | "
-                                    f"Mensajes revisados: **{total_messages:,}** | "
-                                    f"Coincidencias: **{total_occurrences:,}**"
-                                )
-                            )
-                        except discord.HTTPException:
-                            pass
+                    live_messages = 0
+                    live_occurrences = 0
+                    await render_status()
 
                 elapsed = time.monotonic() - started_at
                 embed = discord.Embed(
@@ -450,6 +509,7 @@ class WordCounterBot(commands.Bot):
         self,
         guild_id: int,
         channel: discord.TextChannel,
+        progress: ProgressCallback | None = None,
     ) -> tuple[str, int, int]:
         me = channel.guild.me
         if me is not None:
@@ -489,6 +549,9 @@ class WordCounterBot(commands.Bot):
                     if hits > 0:
                         batch_counts[msg.author.id] += hits
                         occurrences_found += hits
+
+                if progress is not None and messages_scanned % 50 == 0:
+                    await progress(messages_scanned, occurrences_found)
 
                 if batch_size >= 500:
                     await asyncio.to_thread(
