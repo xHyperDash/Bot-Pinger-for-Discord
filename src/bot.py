@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 import logging
+import re
 import time
 
 import discord
@@ -24,6 +26,11 @@ _MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 _PING_INTERVAL_SECONDS = 3.0
 _PING_MAX_MESSAGES = 100
 _PING_MAX_SECONDS = 300.0
+
+_REMOVE_MAX_MESSAGES = 500
+_REMOVE_MAX_SCANNED = 5000
+_REMOVE_BULK_DAYS = 13
+_MENTION_RE = re.compile(r"^<@!?(\d+)>$")
 
 # Callback used while scanning a channel: receives the messages scanned, the
 # occurrences found so far in that channel and an approximate channel progress
@@ -55,6 +62,40 @@ def _estimate_channel_progress(
         return None
     ratio = (upper_id - current_id) / (upper_id - oldest_id)
     return min(max(ratio, 0.0), 1.0)
+
+
+def _parse_remove_args(args: Sequence[str]) -> tuple[int | None, int]:
+    """Parse ``[usuario_id] <cantidad>`` for the remove command."""
+    if len(args) == 1:
+        return None, _parse_remove_amount(args[0])
+    if len(args) == 2:
+        return _parse_remove_user(args[0]), _parse_remove_amount(args[1])
+    raise ValueError(
+        "Uso: `!remove [usuario_id] <cantidad>` (máximo "
+        f"{_REMOVE_MAX_MESSAGES} mensajes)."
+    )
+
+
+def _parse_remove_user(raw: str) -> int:
+    match = _MENTION_RE.match(raw)
+    if match is not None:
+        return int(match.group(1))
+    if raw.isdigit():
+        return int(raw)
+    raise ValueError("El usuario debe ser un ID numérico o una mención.")
+
+
+def _parse_remove_amount(raw: str) -> int:
+    if not raw.isdigit():
+        raise ValueError("La cantidad debe ser un número entero.")
+    amount = int(raw)
+    if amount <= 0:
+        raise ValueError("La cantidad debe ser mayor que 0.")
+    if amount > _REMOVE_MAX_MESSAGES:
+        raise ValueError(
+            f"La cantidad máxima es {_REMOVE_MAX_MESSAGES} mensajes por comando."
+        )
+    return amount
 
 
 def _format_rank_badge(position: int) -> str:
@@ -206,6 +247,55 @@ class WordCounterBot(commands.Bot):
                 await channel.send(f"⏹️ Ping finalizado: {sent} mensajes enviados.")
             except discord.HTTPException:
                 pass
+
+    async def _delete_messages(
+        self,
+        channel: discord.TextChannel | discord.Thread,
+        messages: list[discord.Message],
+    ) -> tuple[int, int]:
+        """Delete messages in bulk when possible and individually for old ones."""
+        cutoff = discord.utils.utcnow() - timedelta(days=_REMOVE_BULK_DAYS)
+        bulk: list[discord.Message] = []
+        single: list[discord.Message] = []
+
+        for message in messages:
+            if (
+                message.pinned
+                or message.is_system()
+                or message.created_at < cutoff
+            ):
+                single.append(message)
+            else:
+                bulk.append(message)
+
+        deleted = 0
+        failed = 0
+
+        for start in range(0, len(bulk), 100):
+            chunk = bulk[start:start + 100]
+            if len(chunk) > 1:
+                try:
+                    await channel.delete_messages(chunk)
+                    deleted += len(chunk)
+                    continue
+                except discord.HTTPException:
+                    pass
+
+            for message in chunk:
+                try:
+                    await message.delete()
+                    deleted += 1
+                except discord.HTTPException:
+                    failed += 1
+
+        for message in single:
+            try:
+                await message.delete()
+                deleted += 1
+            except discord.HTTPException:
+                failed += 1
+
+        return deleted, failed
 
     async def close(self) -> None:
         await self._stop_active_ping()
@@ -479,6 +569,11 @@ class WordCounterBot(commands.Bot):
                 embed.add_field(
                     name=f"`/detener` o `{prefix}detener` *(solo dueño)*",
                     value="Detiene el escaneo de historial en curso sin perder el progreso ya guardado.",
+                    inline=False,
+                )
+                embed.add_field(
+                    name=f"`{prefix}remove [usuario_id] <cantidad>` *(solo dueño)*",
+                    value="Borra los últimos mensajes del canal. Sin ID borra los de todos; con ID, solo los de ese usuario. Máximo 500 por uso.",
                     inline=False,
                 )
             await ctx.send(embed=embed)
@@ -870,6 +965,128 @@ class WordCounterBot(commands.Bot):
 
             sent = stopped.sent if stopped is not None else 0
             await ctx.send(f"⏹️ Ping detenido ({sent} mensajes enviados).")
+
+        @commands.command(name="remove", aliases=["borrar"])
+        async def remove_command(ctx: commands.Context, *args: str) -> None:
+            if ctx.guild is None:
+                await ctx.send("Este comando solo funciona dentro de un servidor.")
+                return
+
+            if not self.config.owner_ids:
+                await ctx.send(
+                    "⚠️ No hay `OWNER_IDS` configurado en `.env`. "
+                    "Agrégalo para habilitar este comando.",
+                    ephemeral=True,
+                )
+                return
+
+            if ctx.author.id not in self.config.owner_ids:
+                await ctx.send(
+                    "❌ Este comando es exclusivo para el dueño del bot.",
+                    ephemeral=True,
+                )
+                return
+
+            try:
+                user_id, amount = _parse_remove_args(args)
+            except ValueError as exc:
+                await ctx.send(f"❌ {exc}", ephemeral=True)
+                return
+
+            channel = ctx.channel
+            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+                await ctx.send(
+                    "❌ Este comando solo funciona en canales de texto.",
+                    ephemeral=True,
+                )
+                return
+
+            if (
+                self.config.allowed_channel_ids
+                and channel.id not in self.config.allowed_channel_ids
+            ):
+                await ctx.send(
+                    "⚠️ Este canal no está incluido en `ALLOWED_CHANNEL_IDS`.",
+                    ephemeral=True,
+                )
+                return
+
+            me = ctx.guild.me
+            if me is not None:
+                perms = channel.permissions_for(me)
+                if not (
+                    perms.manage_messages
+                    and perms.read_message_history
+                    and perms.send_messages
+                ):
+                    await ctx.send(
+                        "❌ Necesito los permisos **Gestionar mensajes**, "
+                        "**Leer el historial de mensajes** y **Enviar mensajes** "
+                        "en este canal.",
+                        ephemeral=True,
+                    )
+                    return
+
+            targets: list[discord.Message] = []
+            scanned = 0
+            async with ctx.typing():
+                async for message in channel.history(limit=None):
+                    scanned += 1
+                    if user_id is None or message.author.id == user_id:
+                        targets.append(message)
+                        if len(targets) >= amount:
+                            break
+                    if scanned >= _REMOVE_MAX_SCANNED:
+                        break
+
+            if not targets:
+                if user_id is None:
+                    await ctx.send("ℹ️ No encontré mensajes para borrar en este canal.")
+                else:
+                    await ctx.send(
+                        "ℹ️ No encontré mensajes de ese usuario en "
+                        f"{scanned:,} mensajes revisados."
+                    )
+                return
+
+            deleted, failed = await self._delete_messages(channel, targets)
+
+            if user_id is None:
+                target_label = "todos los usuarios"
+            else:
+                member = ctx.guild.get_member(user_id)
+                if member is not None:
+                    target_label = (
+                        f"**{discord.utils.escape_markdown(member.display_name)}**"
+                    )
+                else:
+                    target_label = f"`{user_id}`"
+
+            if deleted == 0:
+                await ctx.send(
+                    "❌ No pude eliminar ningún mensaje. Verifica mis permisos "
+                    "y que los mensajes no estén protegidos."
+                )
+                return
+
+            result = (
+                f"🗑️ Eliminé **{deleted}** mensaje(s) de {target_label} "
+                "en este canal."
+            )
+            if failed:
+                result += (
+                    f" No pude borrar **{failed}** (posiblemente demasiado "
+                    "antiguos o sin permisos)."
+                )
+            if len(targets) < amount:
+                result += (
+                    f" Solo encontré **{len(targets)}** de los {amount} solicitados."
+                )
+            if scanned >= _REMOVE_MAX_SCANNED and len(targets) < amount:
+                result += (
+                    f" Revisé como máximo {_REMOVE_MAX_SCANNED:,} mensajes."
+                )
+            await ctx.send(result)
 
     async def _scan_channel_history(
         self,

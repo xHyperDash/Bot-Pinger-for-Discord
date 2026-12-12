@@ -37,6 +37,7 @@ Todos los comandos funcionan tanto como **Slash Commands** (`/`) como con **pref
 - `/detener` o `!detener`: *(exclusivo para IDs en `OWNER_IDS`)* detiene el escaneo de historial en curso y guarda el progreso del lote actual para poder continuarlo después.
 - `/ping @usuario <mensaje>` o `!ping @usuario <mensaje>`: *(dueños y usuarios en `PING_ALLOWED`)* menciona al usuario cada 3 segundos. Solo puede haber un ping activo en todo el bot: si otro usuario lo inicia, el anterior se detiene y se reemplaza. Se detiene solo a los 5 minutos o 100 mensajes.
 - `/pingstop` o `!pingstop`: detiene el ping activo (lo puede detener quien lo inició o un dueño).
+- `!remove [usuario_id] <cantidad>`: *(exclusivo para IDs en `OWNER_IDS`)* borra los últimos mensajes del canal. Sin ID borra los de todos los usuarios; con ID, solo los de ese usuario. Requiere permisos **Gestionar mensajes** y **Leer el historial**, y acepta hasta 500 mensajes por uso.
 - `/ayuda` o `!ayuda`: lista los comandos disponibles.
 
 > La(s) palabra(s) objetivo (`TARGET_WORD`, separadas por coma si son varias) solo se definen en `.env`; ningún usuario puede modificarlas desde Discord. La palabra se cuenta también cuando está pegada a otro texto (por ejemplo, `chamba` cuenta dentro de `michamba` o `chamba123`).

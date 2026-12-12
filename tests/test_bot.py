@@ -9,6 +9,7 @@ from src.bot import (
     _PingSession,
     _estimate_channel_progress,
     _format_progress_bar,
+    _parse_remove_args,
 )
 
 
@@ -166,6 +167,30 @@ class PingLoopTests(unittest.TestCase):
 
         self.assertEqual(len(channel.sent), 1)
         self.assertIsNone(bot._active_ping)
+
+
+class RemoveArgsTests(unittest.TestCase):
+    def test_only_amount_deletes_from_everyone(self) -> None:
+        self.assertEqual(_parse_remove_args(["50"]), (None, 50))
+
+    def test_user_id_and_amount(self) -> None:
+        self.assertEqual(_parse_remove_args(["123456789", "25"]), (123456789, 25))
+
+    def test_accepts_user_mentions(self) -> None:
+        self.assertEqual(_parse_remove_args(["<@123>", "10"]), (123, 10))
+        self.assertEqual(_parse_remove_args(["<@!123>", "10"]), (123, 10))
+
+    def test_rejects_invalid_amounts(self) -> None:
+        for args in (["0"], ["-1"], ["abc"], ["501"]):
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    _parse_remove_args(args)
+
+    def test_rejects_too_many_or_no_arguments(self) -> None:
+        for args in ([], ["1", "2", "3"]):
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    _parse_remove_args(args)
 
 
 if __name__ == "__main__":
