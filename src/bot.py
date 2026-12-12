@@ -966,7 +966,7 @@ class WordCounterBot(commands.Bot):
             sent = stopped.sent if stopped is not None else 0
             await ctx.send(f"⏹️ Ping detenido ({sent} mensajes enviados).")
 
-        @commands.command(name="remove", aliases=["borrar"])
+        @self.command(name="remove", aliases=["borrar"])
         async def remove_command(ctx: commands.Context, *args: str) -> None:
             if ctx.guild is None:
                 await ctx.send("Este comando solo funciona dentro de un servidor.")

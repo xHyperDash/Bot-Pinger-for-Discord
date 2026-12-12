@@ -11,6 +11,9 @@ from src.bot import (
     _format_progress_bar,
     _parse_remove_args,
 )
+from src.config import BotConfig
+from src.counter import WordCounter
+from src.database import WordCountDatabase
 
 
 class ProgressBarTests(unittest.TestCase):
@@ -191,6 +194,21 @@ class RemoveArgsTests(unittest.TestCase):
             with self.subTest(args=args):
                 with self.assertRaises(ValueError):
                     _parse_remove_args(args)
+
+
+class CommandRegistrationTests(unittest.TestCase):
+    def test_remove_command_is_registered(self) -> None:
+        db = WordCountDatabase(":memory:")
+        bot = WordCounterBot(
+            BotConfig(discord_token="x", target_words=("test",)),
+            db,
+            WordCounter("test"),
+        )
+        try:
+            self.assertIsNotNone(bot.get_command("remove"))
+            self.assertIn("remove", bot._command_names)
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":
