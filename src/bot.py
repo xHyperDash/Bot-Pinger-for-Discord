@@ -839,7 +839,7 @@ class WordCounterBot(commands.Bot):
             ctx: commands.Context,
             miembro: discord.Member,
             *,
-            mensaje: str,
+            mensaje: str = "",
         ) -> None:
             if ctx.guild is None:
                 await ctx.send("Este comando solo funciona dentro de un servidor.")
@@ -891,16 +891,13 @@ class WordCounterBot(commands.Bot):
                 )
                 return
 
-            limit_text = "máx. 5 minutos o 100 mensajes"
             target_name = discord.utils.escape_markdown(miembro.display_name)
             async with self._ping_lock:
                 previous = await self._stop_active_ping()
 
                 if previous is None:
                     await ctx.send(
-                        f"✅ Empezaré a mencionar a **{target_name}** cada 3 s "
-                        f"({limit_text}). Usa `{self.config.command_prefix}pingstop` "
-                        f"para detenerlo."
+                        f"✅ Empezaré a mencionar a **{target_name}**"
                     )
                 else:
                     previous_requester = discord.utils.escape_markdown(
@@ -1213,6 +1210,17 @@ class WordCounterBot(commands.Bot):
         error: commands.CommandError,
     ) -> None:
         if isinstance(error, commands.CommandNotFound):
+            return
+        if isinstance(error, commands.MissingRequiredArgument):
+            if ctx.command is not None and ctx.command.qualified_name == "ping":
+                await ctx.send(
+                    f"❌ Uso: `{self.config.command_prefix}ping @usuario <mensaje>`"
+                )
+            else:
+                await ctx.send(
+                    f"❌ Falta el argumento `{error.param.name}`. "
+                    f"Usa `{self.config.command_prefix}ayuda` para ver el formato."
+                )
             return
         if isinstance(
             error,

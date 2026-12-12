@@ -197,18 +197,25 @@ class RemoveArgsTests(unittest.TestCase):
 
 
 class CommandRegistrationTests(unittest.TestCase):
-    def test_remove_command_is_registered(self) -> None:
-        db = WordCountDatabase(":memory:")
-        bot = WordCounterBot(
+    def setUp(self) -> None:
+        self.db = WordCountDatabase(":memory:")
+        self.bot = WordCounterBot(
             BotConfig(discord_token="x", target_words=("test",)),
-            db,
+            self.db,
             WordCounter("test"),
         )
-        try:
-            self.assertIsNotNone(bot.get_command("remove"))
-            self.assertIn("remove", bot._command_names)
-        finally:
-            db.close()
+
+    def tearDown(self) -> None:
+        self.db.close()
+
+    def test_remove_command_is_registered(self) -> None:
+        self.assertIsNotNone(self.bot.get_command("remove"))
+        self.assertIn("remove", self.bot._command_names)
+
+    def test_ping_message_argument_is_optional(self) -> None:
+        command = self.bot.get_command("ping")
+        self.assertIsNotNone(command)
+        self.assertEqual(command.clean_params["mensaje"].default, "")
 
 
 if __name__ == "__main__":
