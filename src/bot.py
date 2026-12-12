@@ -1086,7 +1086,7 @@ class WordCounterBot(commands.Bot):
                 result += (
                     f" Revisé como máximo {_REMOVE_MAX_SCANNED:,} mensajes."
                 )
-            await ctx.send(result)
+            await ctx.send(result, delete_after=3.0)
 
     async def _scan_channel_history(
         self,
