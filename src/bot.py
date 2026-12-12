@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 import logging
 import time
 
@@ -19,6 +20,10 @@ from src.database import WordCountDatabase
 logger = logging.getLogger(__name__)
 
 _MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
+
+_PING_INTERVAL_SECONDS = 3.0
+_PING_MAX_MESSAGES = 100
+_PING_MAX_SECONDS = 300.0
 
 # Callback used while scanning a channel: receives the messages scanned, the
 # occurrences found so far in that channel and an approximate channel progress
@@ -56,6 +61,20 @@ def _format_rank_badge(position: int) -> str:
     return _MEDALS.get(position, f"`#{position}`")
 
 
+@dataclass
+class _PingSession:
+    """State of the single active mention loop."""
+
+    requester_id: int
+    requester_name: str
+    target_id: int
+    target_name: str
+    channel_id: int
+    stop_event: asyncio.Event
+    task: asyncio.Task[None] | None = None
+    sent: int = 0
+
+
 class WordCounterBot(commands.Bot):
     """Discord bot that tracks occurrences of a configured word per user and guild."""
 
@@ -74,6 +93,8 @@ class WordCounterBot(commands.Bot):
         self.counter = counter
         self._scanning_guilds: set[int] = set()
         self._scan_stop_events: dict[int, asyncio.Event] = {}
+        self._active_ping: _PingSession | None = None
+        self._ping_lock = asyncio.Lock()
         self._register_commands()
         self._command_names = self._collect_command_names()
 
@@ -94,6 +115,101 @@ class WordCounterBot(commands.Bot):
             return False
         first_token = rest.split(maxsplit=1)[0].casefold()
         return first_token in self._command_names
+
+    def _can_use_ping(self, user_id: int) -> bool:
+        return (
+            user_id in self.config.owner_ids
+            or user_id in self.config.ping_allowed_ids
+        )
+
+    async def _stop_active_ping(self) -> _PingSession | None:
+        """Stop and await the active mention loop, if any."""
+        session = self._active_ping
+        if session is None:
+            return None
+
+        self._active_ping = None
+        session.stop_event.set()
+        if session.task is not None:
+            session.task.cancel()
+            try:
+                await session.task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Error al detener el ping activo")
+        return session
+
+    async def _ping_loop(
+        self,
+        channel: discord.abc.Messageable,
+        member: discord.Member,
+        message: str,
+        session: _PingSession,
+        interval: float = _PING_INTERVAL_SECONDS,
+        max_messages: int = _PING_MAX_MESSAGES,
+        max_seconds: float = _PING_MAX_SECONDS,
+    ) -> None:
+        content = f"{member.mention} {message}"
+        started_at = time.monotonic()
+        sent = 0
+        try:
+            while sent < max_messages:
+                if session.stop_event.is_set():
+                    break
+                if time.monotonic() - started_at >= max_seconds:
+                    break
+
+                try:
+                    await channel.send(
+                        content,
+                        allowed_mentions=discord.AllowedMentions(users=[member]),
+                    )
+                except discord.Forbidden:
+                    logger.warning(
+                        "Sin permisos para enviar ping en el canal %s",
+                        session.channel_id,
+                    )
+                    break
+                except discord.NotFound:
+                    logger.warning(
+                        "Canal no encontrado al enviar ping: %s",
+                        session.channel_id,
+                    )
+                    break
+                except discord.HTTPException:
+                    logger.exception(
+                        "Error al enviar ping en el canal %s",
+                        session.channel_id,
+                    )
+                    break
+
+                sent += 1
+                session.sent = sent
+                if sent >= max_messages:
+                    break
+
+                try:
+                    await asyncio.wait_for(
+                        session.stop_event.wait(),
+                        timeout=interval,
+                    )
+                    break
+                except asyncio.TimeoutError:
+                    continue
+        finally:
+            if self._active_ping is session:
+                self._active_ping = None
+
+        if not session.stop_event.is_set():
+            try:
+                await channel.send(f"⏹️ Ping finalizado: {sent} mensajes enviados.")
+            except discord.HTTPException:
+                pass
+
+    async def close(self) -> None:
+        await self._stop_active_ping()
+        await super().close()
 
     async def setup_hook(self) -> None:
         try:
@@ -343,6 +459,17 @@ class WordCounterBot(commands.Bot):
                 value="Alias rápido para ver el total general del servidor.",
                 inline=False,
             )
+            if self._can_use_ping(ctx.author.id):
+                embed.add_field(
+                    name=f"`/ping @usuario <mensaje>` o `{prefix}ping @usuario <mensaje>`",
+                    value="Menciona al usuario cada 3 segundos (máximo 5 minutos o 100 mensajes).",
+                    inline=False,
+                )
+                embed.add_field(
+                    name=f"`/pingstop` o `{prefix}pingstop`",
+                    value="Detiene el ping activo.",
+                    inline=False,
+                )
             if ctx.author.id in self.config.owner_ids:
                 embed.add_field(
                     name=f"`/escanear` o `{prefix}escanear [#canal]` *(solo dueño)*",
@@ -604,6 +731,145 @@ class WordCounterBot(commands.Bot):
             await ctx.send(
                 "⏹️ Deteniendo el escaneo... Se guardará el progreso del lote actual y se detendrá en breve."
             )
+
+        @self.hybrid_command(
+            name="ping",
+            description="Menciona a un usuario cada 3 segundos (solo usuarios autorizados).",
+        )
+        @app_commands.describe(
+            miembro="Usuario al que se mencionará",
+            mensaje="Mensaje que se enviará junto con la mención",
+        )
+        async def ping_command(
+            ctx: commands.Context,
+            miembro: discord.Member,
+            *,
+            mensaje: str,
+        ) -> None:
+            if ctx.guild is None:
+                await ctx.send("Este comando solo funciona dentro de un servidor.")
+                return
+
+            if not self._can_use_ping(ctx.author.id):
+                await ctx.send(
+                    "❌ No estás autorizado para usar este comando. "
+                    "Pide al dueño que agregue tu ID a `PING_ALLOWED`.",
+                    ephemeral=True,
+                )
+                return
+
+            if miembro.bot:
+                await ctx.send("❌ No puedo mencionar a un bot.", ephemeral=True)
+                return
+
+            mensaje = mensaje.strip()
+            if not mensaje:
+                await ctx.send(
+                    f"❌ Uso: `{self.config.command_prefix}ping @usuario <mensaje>`",
+                    ephemeral=True,
+                )
+                return
+
+            if len(f"{miembro.mention} {mensaje}") > 2000:
+                await ctx.send(
+                    "❌ El mensaje es demasiado largo (máximo 2000 caracteres "
+                    "incluyendo la mención).",
+                    ephemeral=True,
+                )
+                return
+
+            if (
+                self.config.allowed_channel_ids
+                and ctx.channel.id not in self.config.allowed_channel_ids
+            ):
+                await ctx.send(
+                    "⚠️ Este canal no está incluido en `ALLOWED_CHANNEL_IDS`.",
+                    ephemeral=True,
+                )
+                return
+
+            me = ctx.guild.me
+            if me is not None and not ctx.channel.permissions_for(me).send_messages:
+                await ctx.send(
+                    "❌ No tengo permiso para enviar mensajes en este canal.",
+                    ephemeral=True,
+                )
+                return
+
+            limit_text = "máx. 5 minutos o 100 mensajes"
+            target_name = discord.utils.escape_markdown(miembro.display_name)
+            async with self._ping_lock:
+                previous = await self._stop_active_ping()
+
+                if previous is None:
+                    await ctx.send(
+                        f"✅ Empezaré a mencionar a **{target_name}** cada 3 s "
+                        f"({limit_text}). Usa `{self.config.command_prefix}pingstop` "
+                        f"para detenerlo."
+                    )
+                else:
+                    previous_requester = discord.utils.escape_markdown(
+                        previous.requester_name
+                    )
+                    previous_target = discord.utils.escape_markdown(
+                        previous.target_name
+                    )
+                    await ctx.send(
+                        f"🔄 Detuve el ping anterior de **{previous_requester}** hacia "
+                        f"**{previous_target}** y ahora mencionaré a **{target_name}** "
+                        f"cada 3 s ({limit_text}). "
+                        f"Usa `{self.config.command_prefix}pingstop` para detenerlo."
+                    )
+
+                session = _PingSession(
+                    requester_id=ctx.author.id,
+                    requester_name=ctx.author.display_name,
+                    target_id=miembro.id,
+                    target_name=miembro.display_name,
+                    channel_id=ctx.channel.id,
+                    stop_event=asyncio.Event(),
+                )
+                self._active_ping = session
+                session.task = asyncio.create_task(
+                    self._ping_loop(ctx.channel, miembro, mensaje, session)
+                )
+
+        @self.hybrid_command(
+            name="pingstop",
+            description="Detiene el ping activo.",
+        )
+        async def ping_stop_command(ctx: commands.Context) -> None:
+            if ctx.guild is None:
+                await ctx.send("Este comando solo funciona dentro de un servidor.")
+                return
+
+            if not self._can_use_ping(ctx.author.id):
+                await ctx.send(
+                    "❌ No estás autorizado para usar este comando.",
+                    ephemeral=True,
+                )
+                return
+
+            async with self._ping_lock:
+                session = self._active_ping
+                if session is None:
+                    await ctx.send("ℹ️ No hay ningún ping activo.")
+                    return
+
+                if (
+                    ctx.author.id not in self.config.owner_ids
+                    and ctx.author.id != session.requester_id
+                ):
+                    await ctx.send(
+                        "❌ Solo quien inició el ping o el dueño puede detenerlo.",
+                        ephemeral=True,
+                    )
+                    return
+
+                stopped = await self._stop_active_ping()
+
+            sent = stopped.sent if stopped is not None else 0
+            await ctx.send(f"⏹️ Ping detenido ({sent} mensajes enviados).")
 
     async def _scan_channel_history(
         self,

@@ -1,9 +1,15 @@
 """Unit tests for `src.bot` helpers."""
 
 import asyncio
+from types import SimpleNamespace
 import unittest
 
-from src.bot import WordCounterBot, _estimate_channel_progress, _format_progress_bar
+from src.bot import (
+    WordCounterBot,
+    _PingSession,
+    _estimate_channel_progress,
+    _format_progress_bar,
+)
 
 
 class ProgressBarTests(unittest.TestCase):
@@ -53,6 +59,113 @@ class ChannelProgressTests(unittest.TestCase):
 
     def test_invalid_range_returns_none(self) -> None:
         self.assertIsNone(_estimate_channel_progress(100, 50, 100))
+
+
+class _FakeMember:
+    id = 123
+    mention = "<@123>"
+
+
+class _FakeChannel:
+    def __init__(self, stop_event: asyncio.Event | None = None) -> None:
+        self.sent: list[str] = []
+        self.allowed_mentions: list[object] = []
+        self.stop_event = stop_event
+
+    async def send(self, content: str, **kwargs: object) -> None:
+        self.sent.append(content)
+        self.allowed_mentions.append(kwargs.get("allowed_mentions"))
+        if self.stop_event is not None and len(self.sent) == 1:
+            self.stop_event.set()
+
+
+def _make_session(stop_event: asyncio.Event) -> _PingSession:
+    return _PingSession(
+        requester_id=1,
+        requester_name="Solicitante",
+        target_id=123,
+        target_name="Objetivo",
+        channel_id=456,
+        stop_event=stop_event,
+    )
+
+
+class PingPermissionTests(unittest.TestCase):
+    def _bot(
+        self,
+        *,
+        owner_ids: frozenset[int] = frozenset(),
+        ping_allowed_ids: frozenset[int] = frozenset(),
+    ) -> WordCounterBot:
+        bot = object.__new__(WordCounterBot)
+        bot.config = SimpleNamespace(
+            owner_ids=owner_ids,
+            ping_allowed_ids=ping_allowed_ids,
+        )
+        return bot
+
+    def test_owner_is_allowed(self) -> None:
+        bot = self._bot(owner_ids=frozenset({10}))
+        self.assertTrue(bot._can_use_ping(10))
+
+    def test_user_in_ping_allowed_is_allowed(self) -> None:
+        bot = self._bot(ping_allowed_ids=frozenset({20}))
+        self.assertTrue(bot._can_use_ping(20))
+
+    def test_other_user_is_denied(self) -> None:
+        bot = self._bot(
+            owner_ids=frozenset({10}),
+            ping_allowed_ids=frozenset({20}),
+        )
+        self.assertFalse(bot._can_use_ping(30))
+
+
+class PingLoopTests(unittest.TestCase):
+    def test_sends_until_max_messages_and_notifies(self) -> None:
+        bot = object.__new__(WordCounterBot)
+        stop_event = asyncio.Event()
+        session = _make_session(stop_event)
+        bot._active_ping = session
+        channel = _FakeChannel()
+
+        asyncio.run(
+            bot._ping_loop(
+                channel,  # type: ignore[arg-type]
+                _FakeMember(),  # type: ignore[arg-type]
+                "hola",
+                session,
+                interval=0.01,
+                max_messages=2,
+            )
+        )
+
+        self.assertEqual(len(channel.sent), 3)
+        self.assertEqual(channel.sent[0], "<@123> hola")
+        self.assertEqual(channel.sent[1], "<@123> hola")
+        self.assertIn("Ping finalizado", channel.sent[2])
+        self.assertIsNone(bot._active_ping)
+        self.assertIsNotNone(channel.allowed_mentions[0])
+
+    def test_stop_event_ends_loop_without_final_notice(self) -> None:
+        bot = object.__new__(WordCounterBot)
+        stop_event = asyncio.Event()
+        session = _make_session(stop_event)
+        bot._active_ping = session
+        channel = _FakeChannel(stop_event=stop_event)
+
+        asyncio.run(
+            bot._ping_loop(
+                channel,  # type: ignore[arg-type]
+                _FakeMember(),  # type: ignore[arg-type]
+                "hola",
+                session,
+                interval=10.0,
+                max_messages=100,
+            )
+        )
+
+        self.assertEqual(len(channel.sent), 1)
+        self.assertIsNone(bot._active_ping)
 
 
 if __name__ == "__main__":

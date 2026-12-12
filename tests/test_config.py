@@ -29,6 +29,19 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_config()
 
+    def test_parses_ping_allowed_ids(self) -> None:
+        env = {
+            "DISCORD_TOKEN": "token-de-prueba",
+            "TARGET_WORD": "chamba",
+            "OWNER_IDS": "111, 222",
+            "PING_ALLOWED": "333, 444 ,, 333",
+        }
+        with patch("src.config.load_dotenv"), patch.dict(os.environ, env, clear=True):
+            config = load_config()
+
+        self.assertEqual(config.owner_ids, frozenset({111, 222}))
+        self.assertEqual(config.ping_allowed_ids, frozenset({333, 444}))
+
 
 if __name__ == "__main__":
     unittest.main()

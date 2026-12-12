@@ -20,6 +20,7 @@ Bot de Discord en Python que cuenta automáticamente cuántas veces los miembros
 │   ├── database.py       # Persistencia en SQLite (modo WAL, consultas por servidor y usuario)
 │   └── main.py           # Lógica principal de arranque
 └── tests/
+    ├── test_bot.py
     ├── test_config.py
     ├── test_counter.py
     └── test_database.py
@@ -34,6 +35,8 @@ Todos los comandos funcionan tanto como **Slash Commands** (`/`) como con **pref
 - `/total` o `!total`: alias rápido para consultar el total general del servidor.
 - `/escanear [canal]` o `!escanear [#canal]`: *(exclusivo para IDs en `OWNER_IDS`)* recorre el historial de mensajes del servidor o de un canal específico sin duplicar conteos. Muestra el avance en el mismo mensaje con dos barras: una global por canales y otra del canal actual (porcentaje aproximado según el rango de mensajes), además de mensajes revisados y coincidencias.
 - `/detener` o `!detener`: *(exclusivo para IDs en `OWNER_IDS`)* detiene el escaneo de historial en curso y guarda el progreso del lote actual para poder continuarlo después.
+- `/ping @usuario <mensaje>` o `!ping @usuario <mensaje>`: *(dueños y usuarios en `PING_ALLOWED`)* menciona al usuario cada 3 segundos. Solo puede haber un ping activo en todo el bot: si otro usuario lo inicia, el anterior se detiene y se reemplaza. Se detiene solo a los 5 minutos o 100 mensajes.
+- `/pingstop` o `!pingstop`: detiene el ping activo (lo puede detener quien lo inició o un dueño).
 - `/ayuda` o `!ayuda`: lista los comandos disponibles.
 
 > La(s) palabra(s) objetivo (`TARGET_WORD`, separadas por coma si son varias) solo se definen en `.env`; ningún usuario puede modificarlas desde Discord. La palabra se cuenta también cuando está pegada a otro texto (por ejemplo, `chamba` cuenta dentro de `michamba` o `chamba123`).
@@ -81,6 +84,7 @@ Pasos:
    - `TARGET_WORD` (varias palabras separadas por coma)
    - `COMMAND_PREFIX` (opcional, por defecto `!`)
    - `OWNER_IDS` (para `/escanear`)
+   - `PING_ALLOWED` (usuarios que pueden usar `!ping`, además del dueño)
    - `ANNOUNCE_EVERY`, `TOP_LIMIT`, `IGNORE_ACCENTS`, `ALLOWED_CHANNEL_IDS` (opcionales)
 4. Inicia el deployment y revisa la consola: debe instalar `requirements.txt`, crear `data/word_counts.db` y mostrar `Bot conectado como ...`.
 5. Descarga el archivo `data/word_counts.db` de vez en cuando como copia de seguridad.

@@ -73,6 +73,7 @@ class BotConfig:
     announce_every: int = 100
     allowed_channel_ids: frozenset[int] = frozenset()
     owner_ids: frozenset[int] = frozenset()
+    ping_allowed_ids: frozenset[int] = frozenset()
 
 
 def load_config() -> BotConfig:
@@ -99,6 +100,7 @@ def load_config() -> BotConfig:
     )
     allowed_channel_ids = _parse_int_set(os.getenv("ALLOWED_CHANNEL_IDS"))
     owner_ids = _parse_int_set(os.getenv("OWNER_IDS"))
+    ping_allowed_ids = _parse_int_set(os.getenv("PING_ALLOWED"))
 
     return BotConfig(
         discord_token=discord_token,
@@ -110,4 +112,5 @@ def load_config() -> BotConfig:
         announce_every=announce_every,
         allowed_channel_ids=allowed_channel_ids,
         owner_ids=owner_ids,
+        ping_allowed_ids=ping_allowed_ids,
     )
