@@ -20,9 +20,10 @@ logger = logging.getLogger(__name__)
 
 _MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 
-# Callback used while scanning a channel: receives the messages scanned and the
-# occurrences found so far in that channel.
-ProgressCallback = Callable[[int, int], Awaitable[None]]
+# Callback used while scanning a channel: receives the messages scanned, the
+# occurrences found so far in that channel and an approximate channel progress
+# ratio (0.0-1.0) or ``None`` when it cannot be estimated.
+ProgressCallback = Callable[[int, int, float | None], Awaitable[None]]
 
 
 def _format_progress_bar(current: int, total: int, width: int = 20) -> str:
@@ -32,6 +33,23 @@ def _format_progress_bar(current: int, total: int, width: int = 20) -> str:
     ratio = min(max(current / total, 0.0), 1.0)
     filled = int(ratio * width)
     return "█" * filled + "░" * (width - filled)
+
+
+def _estimate_channel_progress(
+    upper_id: int,
+    current_id: int,
+    oldest_id: int | None,
+) -> float | None:
+    """Approximate channel progress from the snowflake id range.
+
+    Discord does not expose a message count for text channels, so the scanned
+    span between the original upper bound and the oldest message is used as a
+    proxy. Returns ``None`` when the range cannot be computed.
+    """
+    if oldest_id is None or upper_id <= oldest_id:
+        return None
+    ratio = (upper_id - current_id) / (upper_id - oldest_id)
+    return min(max(ratio, 0.0), 1.0)
 
 
 def _format_rank_badge(position: int) -> str:
@@ -413,6 +431,7 @@ class WordCounterBot(commands.Bot):
             current_channel_name = ""
             live_messages = 0
             live_occurrences = 0
+            live_channel_percent: float | None = None
 
             def build_status_text() -> str:
                 percentage = (
@@ -434,6 +453,14 @@ class WordCounterBot(commands.Bot):
                         f"📺 Canal actual: **#{current_channel_name}** "
                         f"({current_channel_index}/{total_channels})"
                     )
+                    if live_channel_percent is not None:
+                        channel_bar = _format_progress_bar(
+                            int(live_channel_percent * 100), 100
+                        )
+                        lines.append(
+                            f"`{channel_bar}` **{live_channel_percent * 100:.0f}%** "
+                            f"del canal (aprox.) · {live_messages:,} mensajes revisados"
+                        )
                 return "\n".join(lines)
 
             try:
@@ -459,10 +486,12 @@ class WordCounterBot(commands.Bot):
             async def on_channel_progress(
                 messages_scanned: int,
                 occurrences_found: int,
+                channel_percent: float | None,
             ) -> None:
-                nonlocal live_messages, live_occurrences
+                nonlocal live_messages, live_occurrences, live_channel_percent
                 live_messages = messages_scanned
                 live_occurrences = occurrences_found
+                live_channel_percent = channel_percent
 
             status_task = asyncio.create_task(status_updater())
 
@@ -486,6 +515,7 @@ class WordCounterBot(commands.Bot):
                     current_channel_name = target_channel.name
                     live_messages = 0
                     live_occurrences = 0
+                    live_channel_percent = 0.0
 
                     status, msgs, hits = await self._scan_channel_history(
                         ctx.guild.id,
@@ -497,6 +527,7 @@ class WordCounterBot(commands.Bot):
                     total_occurrences += hits
                     live_messages = 0
                     live_occurrences = 0
+                    live_channel_percent = None
 
                     if status == "cancelado":
                         cancelled = True
@@ -591,7 +622,7 @@ class WordCounterBot(commands.Bot):
                 return "sin_permisos", 0, 0
 
         default_anchor_id = discord.utils.time_snowflake(discord.utils.utcnow())
-        should_scan, before_id = await asyncio.to_thread(
+        should_scan, before_id, progress_upper_id = await asyncio.to_thread(
             self.db.prepare_channel_backfill,
             guild_id,
             channel.id,
@@ -603,6 +634,13 @@ class WordCounterBot(commands.Bot):
 
         if stop_event is not None and stop_event.is_set():
             return "cancelado", 0, 0
+
+        oldest_message_id: int | None = None
+        try:
+            async for oldest_message in channel.history(limit=1, oldest_first=True):
+                oldest_message_id = oldest_message.id
+        except discord.Forbidden:
+            return "sin_permisos", 0, 0
 
         batch_counts: dict[int, int] = defaultdict(int)
         batch_size = 0
@@ -640,7 +678,15 @@ class WordCounterBot(commands.Bot):
                         occurrences_found += hits
 
                 if progress is not None and messages_scanned % 50 == 0:
-                    await progress(messages_scanned, occurrences_found)
+                    await progress(
+                        messages_scanned,
+                        occurrences_found,
+                        _estimate_channel_progress(
+                            progress_upper_id,
+                            msg.id,
+                            oldest_message_id,
+                        ),
+                    )
 
                 if batch_size >= 500:
                     await asyncio.to_thread(

@@ -157,8 +157,12 @@ class WordCountDatabase:
         channel_id: int,
         word: str,
         default_anchor_id: int,
-    ) -> tuple[bool, int]:
-        """Return `(should_scan, before_message_id)` for scanning a channel's history."""
+    ) -> tuple[bool, int, int]:
+        """Return `(should_scan, before_message_id, progress_upper_id)`.
+
+        `progress_upper_id` is the exclusive upper message id of the original
+        scan, so resumed scans can keep reporting overall channel progress.
+        """
         with self._lock, self._conn:
             row = self._conn.execute(
                 """
@@ -181,17 +185,17 @@ class WordCountDatabase:
                     """,
                     (guild_id, channel_id, word, default_anchor_id),
                 )
-                return True, default_anchor_id + 1
+                return True, default_anchor_id + 1, default_anchor_id + 1
 
             upper_bound, upper_inclusive, oldest_scanned_id, backfill_completed = row
             if int(backfill_completed) == 1:
-                return False, 0
+                return False, 0, 0
 
+            progress_upper_id = int(upper_bound) + (1 if int(upper_inclusive) else 0)
             if oldest_scanned_id is not None:
-                return True, int(oldest_scanned_id)
+                return True, int(oldest_scanned_id), progress_upper_id
 
-            before_id = int(upper_bound) + (1 if int(upper_inclusive) else 0)
-            return True, before_id
+            return True, progress_upper_id, progress_upper_id
 
     def commit_backfill_batch(
         self,

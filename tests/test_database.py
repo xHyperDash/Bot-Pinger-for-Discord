@@ -42,26 +42,35 @@ class WordCountDatabaseTests(unittest.TestCase):
         self.assertIsNone(self.db.record_live_occurrence(1, 50, 10, "pan", 2, message_id=1000))
         self.assertEqual(self.db.record_live_occurrence(1, 50, 10, "pan", 1, message_id=1050), 3)
 
-        should_scan, before_id = self.db.prepare_channel_backfill(1, 50, "pan", default_anchor_id=2000)
+        should_scan, before_id, progress_upper = self.db.prepare_channel_backfill(
+            1, 50, "pan", default_anchor_id=2000
+        )
         self.assertTrue(should_scan)
         self.assertEqual(before_id, 1000)
+        self.assertEqual(progress_upper, 1000)
 
         self.db.commit_backfill_batch(1, 50, "pan", {10: 4, 20: 3}, oldest_message_id=500, completed=False)
-        should_scan_resume, resume_before = self.db.prepare_channel_backfill(1, 50, "pan", default_anchor_id=2000)
+        should_scan_resume, resume_before, resume_upper = self.db.prepare_channel_backfill(
+            1, 50, "pan", default_anchor_id=2000
+        )
         self.assertTrue(should_scan_resume)
         self.assertEqual(resume_before, 500)
+        self.assertEqual(resume_upper, 1000)
 
         self.db.commit_backfill_batch(1, 50, "pan", {20: 2}, oldest_message_id=100, completed=True)
-        should_scan_again, _ = self.db.prepare_channel_backfill(1, 50, "pan", default_anchor_id=3000)
+        should_scan_again, _, _ = self.db.prepare_channel_backfill(1, 50, "pan", default_anchor_id=3000)
         self.assertFalse(should_scan_again)
 
         self.assertEqual(self.db.get_user_count(1, 10, "pan"), 7)
         self.assertEqual(self.db.get_user_count(1, 20, "pan"), 5)
 
     def test_backfill_anchor_skips_live_inside_anchor_range(self) -> None:
-        should_scan, before_id = self.db.prepare_channel_backfill(1, 77, "pan", default_anchor_id=5000)
+        should_scan, before_id, progress_upper = self.db.prepare_channel_backfill(
+            1, 77, "pan", default_anchor_id=5000
+        )
         self.assertTrue(should_scan)
         self.assertEqual(before_id, 5001)
+        self.assertEqual(progress_upper, 5001)
 
         self.assertIsNone(self.db.record_live_occurrence(1, 77, 10, "pan", 3, message_id=5000))
         self.assertEqual(self.db.record_live_occurrence(1, 77, 10, "pan", 2, message_id=5001), 2)

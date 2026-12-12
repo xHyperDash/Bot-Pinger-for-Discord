@@ -3,7 +3,7 @@
 import asyncio
 import unittest
 
-from src.bot import WordCounterBot, _format_progress_bar
+from src.bot import WordCounterBot, _estimate_channel_progress, _format_progress_bar
 
 
 class ProgressBarTests(unittest.TestCase):
@@ -35,6 +35,24 @@ class ScanCancellationTests(unittest.TestCase):
         )
 
         self.assertEqual((status, messages, hits), ("cancelado", 0, 0))
+
+
+class ChannelProgressTests(unittest.TestCase):
+    def test_half_way_returns_half(self) -> None:
+        self.assertAlmostEqual(_estimate_channel_progress(1000, 500, 0), 0.5)
+
+    def test_at_oldest_message_returns_full(self) -> None:
+        self.assertAlmostEqual(_estimate_channel_progress(1000, 0, 0), 1.0)
+
+    def test_clamps_out_of_range(self) -> None:
+        self.assertEqual(_estimate_channel_progress(1000, 1200, 0), 0.0)
+        self.assertEqual(_estimate_channel_progress(1000, -100, 0), 1.0)
+
+    def test_unknown_oldest_returns_none(self) -> None:
+        self.assertIsNone(_estimate_channel_progress(1000, 500, None))
+
+    def test_invalid_range_returns_none(self) -> None:
+        self.assertIsNone(_estimate_channel_progress(100, 50, 100))
 
 
 if __name__ == "__main__":
