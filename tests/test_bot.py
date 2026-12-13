@@ -7,6 +7,7 @@ import unittest
 from src.bot import (
     WordCounterBot,
     _PingSession,
+    _build_ping_content,
     _estimate_channel_progress,
     _format_progress_bar,
     _parse_remove_args,
@@ -170,6 +171,36 @@ class PingLoopTests(unittest.TestCase):
 
         self.assertEqual(len(channel.sent), 1)
         self.assertIsNone(bot._active_ping)
+
+    def test_sends_only_mention_when_message_is_empty(self) -> None:
+        bot = object.__new__(WordCounterBot)
+        stop_event = asyncio.Event()
+        session = _make_session(stop_event)
+        bot._active_ping = session
+        channel = _FakeChannel()
+
+        asyncio.run(
+            bot._ping_loop(
+                channel,  # type: ignore[arg-type]
+                _FakeMember(),  # type: ignore[arg-type]
+                "   ",
+                session,
+                interval=0.01,
+                max_messages=1,
+            )
+        )
+
+        self.assertEqual(channel.sent[0], "<@123>")
+        self.assertIsNone(bot._active_ping)
+
+
+class PingContentTests(unittest.TestCase):
+    def test_mention_only_when_message_is_empty(self) -> None:
+        self.assertEqual(_build_ping_content("<@123>", ""), "<@123>")
+        self.assertEqual(_build_ping_content("<@123>", "   "), "<@123>")
+
+    def test_mention_plus_trimmed_message(self) -> None:
+        self.assertEqual(_build_ping_content("<@123>", " hola "), "<@123> hola")
 
 
 class RemoveArgsTests(unittest.TestCase):

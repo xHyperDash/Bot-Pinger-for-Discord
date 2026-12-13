@@ -64,6 +64,12 @@ def _estimate_channel_progress(
     return min(max(ratio, 0.0), 1.0)
 
 
+def _build_ping_content(mention: str, message: str) -> str:
+    """Build a ping message: the mention plus optional text."""
+    message = message.strip()
+    return f"{mention} {message}" if message else mention
+
+
 def _parse_remove_args(args: Sequence[str]) -> tuple[int | None, int]:
     """Parse ``[usuario_id] <cantidad>`` for the remove command."""
     if len(args) == 1:
@@ -191,7 +197,7 @@ class WordCounterBot(commands.Bot):
         max_messages: int = _PING_MAX_MESSAGES,
         max_seconds: float = _PING_MAX_SECONDS,
     ) -> None:
-        content = f"{member.mention} {message}"
+        content = _build_ping_content(member.mention, message)
         started_at = time.monotonic()
         sent = 0
         try:
@@ -551,8 +557,8 @@ class WordCounterBot(commands.Bot):
             )
             if self._can_use_ping(ctx.author.id):
                 embed.add_field(
-                    name=f"`/ping @usuario <mensaje>` o `{prefix}ping @usuario <mensaje>`",
-                    value="Menciona al usuario cada 3 segundos (máximo 5 minutos o 100 mensajes).",
+                    name=f"`/ping @usuario [mensaje]` o `{prefix}ping @usuario [mensaje]`",
+                    value="Menciona al usuario cada 3 segundos (máximo 5 minutos o 100 mensajes). Sin mensaje, envía solo la mención.",
                     inline=False,
                 )
                 embed.add_field(
@@ -858,14 +864,7 @@ class WordCounterBot(commands.Bot):
                 return
 
             mensaje = mensaje.strip()
-            if not mensaje:
-                await ctx.send(
-                    f"❌ Uso: `{self.config.command_prefix}ping @usuario <mensaje>`",
-                    ephemeral=True,
-                )
-                return
-
-            if len(f"{miembro.mention} {mensaje}") > 2000:
+            if len(_build_ping_content(miembro.mention, mensaje)) > 2000:
                 await ctx.send(
                     "❌ El mensaje es demasiado largo (máximo 2000 caracteres "
                     "incluyendo la mención).",
@@ -891,13 +890,16 @@ class WordCounterBot(commands.Bot):
                 )
                 return
 
+            limit_text = "máx. 5 minutos o 100 mensajes"
             target_name = discord.utils.escape_markdown(miembro.display_name)
             async with self._ping_lock:
                 previous = await self._stop_active_ping()
 
                 if previous is None:
                     await ctx.send(
-                        f"✅ Empezaré a mencionar a **{target_name}**"
+                        f"✅ Empezaré a mencionar a **{target_name}** cada 3 s "
+                        f"({limit_text}). Usa `{self.config.command_prefix}pingstop` "
+                        f"para detenerlo."
                     )
                 else:
                     previous_requester = discord.utils.escape_markdown(
@@ -1214,7 +1216,7 @@ class WordCounterBot(commands.Bot):
         if isinstance(error, commands.MissingRequiredArgument):
             if ctx.command is not None and ctx.command.qualified_name == "ping":
                 await ctx.send(
-                    f"❌ Uso: `{self.config.command_prefix}ping @usuario <mensaje>`"
+                    f"❌ Uso: `{self.config.command_prefix}ping @usuario [mensaje]`"
                 )
             else:
                 await ctx.send(
