@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+import re
+
 import discord
 
 DEFAULT_FIRE_EMOJI = "🔥"
 _MAX_DESCRIPTION = 2000
 _MAX_ATTACHMENT_LINKS = 5
+_MAX_PREVIEW_URLS = 3
 _IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+
+_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+_SUPPRESSED_URL_RE = re.compile(r"<https?://[^>]+>")
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_URL_TRAILING_CHARS = ").,;:!?*_~]}\"'"
+_NO_TEXT_PLACEHOLDER = "*(mensaje sin texto)*"
 
 
 def _normalize_configured_emoji(value: str) -> str:
@@ -72,6 +83,83 @@ def truncate(text: str, limit: int) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
+def _clean_url(url: str) -> str:
+    """Drop trailing punctuation that usually belongs to the sentence."""
+    cleaned = url.strip()
+    while cleaned and cleaned[-1] in _URL_TRAILING_CHARS:
+        cleaned = cleaned[:-1]
+    return cleaned
+
+
+def _strip_no_preview_regions(text: str) -> str:
+    """Remove code blocks and angle-bracket links, which Discord ignores."""
+    text = _SUPPRESSED_URL_RE.sub(" ", text)
+    text = _FENCED_CODE_RE.sub(" ", text)
+    return _INLINE_CODE_RE.sub(" ", text)
+
+
+def extract_preview_urls(
+    message: discord.Message, limit: int = _MAX_PREVIEW_URLS
+) -> list[str]:
+    """Return the links of a message that Discord should unfurl.
+
+    Links wrapped in ``<...>`` or inside code blocks are skipped because
+    Discord does not generate previews for them. Embed URLs are included so
+    links that were auto-embedded but are not in the text still count.
+    """
+    if limit <= 0:
+        return []
+
+    jump_url = getattr(message, "jump_url", None)
+    candidates: list[str] = []
+
+    content = getattr(message, "content", "") or ""
+    for match in _URL_RE.finditer(_strip_no_preview_regions(content)):
+        candidates.append(match.group(0))
+
+    for embed in getattr(message, "embeds", None) or []:
+        embed_url = getattr(embed, "url", None)
+        if embed_url:
+            candidates.append(str(embed_url))
+
+    urls: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        url = _clean_url(candidate)
+        if not url or url == jump_url:
+            continue
+        scheme, _, rest = url.partition("://")
+        if scheme not in {"http", "https"} or not rest:
+            continue
+        key = url[:-1] if url.endswith("/") else url
+        if key in seen:
+            continue
+        seen.add(key)
+        urls.append(url)
+        if len(urls) >= limit:
+            break
+    return urls
+
+
+def build_fireboard_content(
+    reaction_count: int,
+    urls: Sequence[str] = (),
+    *,
+    emoji: str = DEFAULT_FIRE_EMOJI,
+) -> str:
+    """Build the message text that carries the count and the links to unfurl."""
+    header = f"{_display_emoji(emoji)} **{reaction_count}**"
+    parts: list[str] = []
+    total = len(header)
+    for index, url in enumerate(urls):
+        piece = f" · {url}" if index == 0 else f"\n{url}"
+        if total + len(piece) > _MAX_DESCRIPTION:
+            break
+        parts.append(piece)
+        total += len(piece)
+    return header + "".join(parts)
+
+
 def _is_image(attachment: discord.Attachment) -> bool:
     content_type = attachment.content_type or ""
     if content_type.startswith("image/"):
@@ -79,32 +167,40 @@ def _is_image(attachment: discord.Attachment) -> bool:
     return attachment.filename.lower().endswith(_IMAGE_EXTENSIONS)
 
 
+def _build_description(message: discord.Message) -> str:
+    """Return the quoted text, using a placeholder when only links remain."""
+    raw = (getattr(message, "content", "") or "").strip()
+    if not raw:
+        return _NO_TEXT_PLACEHOLDER
+    without_links = _URL_RE.sub(
+        " ", _SUPPRESSED_URL_RE.sub(" ", raw)
+    ).strip()
+    if not without_links:
+        return _NO_TEXT_PLACEHOLDER
+    return truncate(raw, _MAX_DESCRIPTION)
+
+
 def build_fireboard_embed(
     message: discord.Message,
-    reaction_count: int,
     *,
     emoji: str = DEFAULT_FIRE_EMOJI,
 ) -> discord.Embed:
-    """Build the embed published in the fireboard for a source message."""
-    description = truncate(message.content or "", _MAX_DESCRIPTION)
-    if not description:
-        description = "*(mensaje sin texto)*"
+    """Build the embed published in the fireboard for a source message.
 
+    The reaction count lives in the message content, not in the embed, so
+    updating it never replaces the embed list and Discord keeps the native
+    link preview (the playable video card) alive.
+    """
     embed = discord.Embed(
-        title="🔥 Mensaje destacado",
+        title=f"{_display_emoji(emoji)} Mensaje destacado",
         url=message.jump_url,
-        description=description,
+        description=_build_description(message),
         color=discord.Color.orange(),
         timestamp=message.created_at,
     )
     embed.set_author(
         name=message.author.display_name,
         icon_url=message.author.display_avatar.url,
-    )
-    embed.add_field(
-        name=f"{_display_emoji(emoji)} Reacciones",
-        value=str(reaction_count),
-        inline=True,
     )
     embed.add_field(
         name="Canal",

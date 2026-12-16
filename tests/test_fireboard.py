@@ -7,9 +7,11 @@ import unittest
 import discord
 
 from src.fireboard import (
+    build_fireboard_content,
     build_fireboard_embed,
     build_fireboard_view,
     count_fire_reactions,
+    extract_preview_urls,
     is_fire_emoji,
     truncate,
 )
@@ -69,6 +71,122 @@ class CountReactionsTests(unittest.TestCase):
         self.assertEqual(count_fire_reactions(SimpleNamespace(reactions=[])), 0)
 
 
+class ExtractPreviewUrlsTests(unittest.TestCase):
+    def _message(self, content: str = "", embeds: list[object] | None = None):
+        return SimpleNamespace(
+            content=content,
+            embeds=embeds or [],
+            jump_url="https://discord.com/channels/1/2/3",
+        )
+
+    def test_extracts_content_urls_in_order(self) -> None:
+        urls = extract_preview_urls(
+            self._message("Mira https://youtu.be/abc y https://example.com/x")
+        )
+        self.assertEqual(
+            urls, ["https://youtu.be/abc", "https://example.com/x"]
+        )
+
+    def test_skips_angle_bracket_urls(self) -> None:
+        self.assertEqual(
+            extract_preview_urls(self._message("<https://youtu.be/abc>")), []
+        )
+
+    def test_skips_fenced_code_blocks(self) -> None:
+        self.assertEqual(
+            extract_preview_urls(
+                self._message("```\nhttps://youtu.be/abc\n```")
+            ),
+            [],
+        )
+
+    def test_skips_inline_code(self) -> None:
+        self.assertEqual(
+            extract_preview_urls(self._message("`https://youtu.be/abc`")), []
+        )
+
+    def test_markdown_masked_link(self) -> None:
+        self.assertEqual(
+            extract_preview_urls(
+                self._message("[video](https://youtu.be/abc)")
+            ),
+            ["https://youtu.be/abc"],
+        )
+
+    def test_strips_trailing_punctuation(self) -> None:
+        self.assertEqual(
+            extract_preview_urls(self._message("Mira https://example.com/x.")),
+            ["https://example.com/x"],
+        )
+
+    def test_deduplicates_and_limits(self) -> None:
+        content = (
+            "https://a.com/1 https://a.com/2 https://a.com/3 https://a.com/4"
+        )
+        self.assertEqual(
+            extract_preview_urls(self._message(content)),
+            ["https://a.com/1", "https://a.com/2", "https://a.com/3"],
+        )
+        self.assertEqual(
+            len(extract_preview_urls(self._message(content), limit=4)), 4
+        )
+
+    def test_ignores_jump_url(self) -> None:
+        self.assertEqual(
+            extract_preview_urls(
+                self._message("https://discord.com/channels/1/2/3")
+            ),
+            [],
+        )
+
+    def test_includes_embed_urls(self) -> None:
+        embed = SimpleNamespace(url="https://youtu.be/abc")
+        self.assertEqual(
+            extract_preview_urls(self._message("Hola", embeds=[embed])),
+            ["https://youtu.be/abc"],
+        )
+
+    def test_no_links(self) -> None:
+        self.assertEqual(extract_preview_urls(self._message("Hola")), [])
+
+    def test_zero_limit(self) -> None:
+        self.assertEqual(
+            extract_preview_urls(self._message("https://a.com"), limit=0), []
+        )
+
+
+class ContentTests(unittest.TestCase):
+    def test_count_only(self) -> None:
+        self.assertEqual(build_fireboard_content(7), "🔥 **7**")
+
+    def test_count_and_one_link(self) -> None:
+        self.assertEqual(
+            build_fireboard_content(4, ["https://youtu.be/abc"]),
+            "🔥 **4** · https://youtu.be/abc",
+        )
+
+    def test_count_and_several_links(self) -> None:
+        self.assertEqual(
+            build_fireboard_content(
+                5, ["https://a.com/1", "https://a.com/2"]
+            ),
+            "🔥 **5** · https://a.com/1\nhttps://a.com/2",
+        )
+
+    def test_custom_emoji(self) -> None:
+        self.assertEqual(
+            build_fireboard_content(4, emoji="fire:123"), "<:fire:123> **4**"
+        )
+
+    def test_drops_links_that_do_not_fit(self) -> None:
+        huge = "https://example.com/" + "a" * 2100
+        self.assertEqual(build_fireboard_content(4, [huge]), "🔥 **4**")
+        self.assertEqual(
+            build_fireboard_content(4, ["https://a.com", huge]),
+            "🔥 **4** · https://a.com",
+        )
+
+
 class EmbedTests(unittest.TestCase):
     def _message(self, **overrides: object) -> SimpleNamespace:
         author = SimpleNamespace(
@@ -88,17 +206,23 @@ class EmbedTests(unittest.TestCase):
         return SimpleNamespace(**base)
 
     def test_basic_embed(self) -> None:
-        embed = build_fireboard_embed(self._message(), 7)  # type: ignore[arg-type]
+        embed = build_fireboard_embed(self._message())  # type: ignore[arg-type]
         self.assertEqual(embed.description, "Hola mundo")
         self.assertEqual(embed.url, "https://discord.com/channels/1/2/3")
         self.assertEqual(embed.author.name, "Autor")
+        self.assertEqual(embed.title, "🔥 Mensaje destacado")
         fields = {field.name: field.value for field in embed.fields}
-        self.assertEqual(fields["🔥 Reacciones"], "7")
-        self.assertEqual(fields["Canal"], "#general")
+        self.assertEqual(fields, {"Canal": "#general"})
 
     def test_empty_content_uses_placeholder(self) -> None:
         embed = build_fireboard_embed(  # type: ignore[arg-type]
-            self._message(content="   "), 4
+            self._message(content="   ")
+        )
+        self.assertEqual(embed.description, "*(mensaje sin texto)*")
+
+    def test_link_only_content_uses_placeholder(self) -> None:
+        embed = build_fireboard_embed(  # type: ignore[arg-type]
+            self._message(content="https://youtu.be/abc")
         )
         self.assertEqual(embed.description, "*(mensaje sin texto)*")
 
@@ -119,18 +243,18 @@ class EmbedTests(unittest.TestCase):
             filename="img2.jpg",
         )
         embed = build_fireboard_embed(  # type: ignore[arg-type]
-            self._message(attachments=[image, pdf, second_image]), 4
+            self._message(attachments=[image, pdf, second_image])
         )
         self.assertEqual(embed.image.url, "https://cdn.example/img.png")
         fields = {field.name: field.value for field in embed.fields}
         self.assertIn("doc.pdf", fields["Adjuntos"])
         self.assertIn("img2.jpg", fields["Adjuntos"])
 
-    def test_custom_emoji_field_name(self) -> None:
+    def test_custom_emoji_in_title(self) -> None:
         embed = build_fireboard_embed(  # type: ignore[arg-type]
-            self._message(), 4, emoji="fire:123"
+            self._message(), emoji="fire:123"
         )
-        self.assertIn("Reacciones", embed.fields[0].name)
+        self.assertTrue(embed.title.startswith("<:fire:123>"))
 
 
 class ViewTests(unittest.TestCase):

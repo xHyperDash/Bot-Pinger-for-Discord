@@ -19,9 +19,11 @@ from src.config import BotConfig
 from src.counter import WordCounter, crossed_milestone
 from src.database import FireboardPost, WordCountDatabase
 from src.fireboard import (
+    build_fireboard_content,
     build_fireboard_embed,
     build_fireboard_view,
     count_fire_reactions,
+    extract_preview_urls,
     is_fire_emoji,
 )
 
@@ -596,15 +598,25 @@ class WordCounterBot(commands.Bot):
 
             embed = build_fireboard_embed(
                 message,
+                emoji=self.config.fireboard_emoji,
+            )
+            content = build_fireboard_content(
                 reaction_count,
+                extract_preview_urls(message),
                 emoji=self.config.fireboard_emoji,
             )
             view = build_fireboard_view(message.jump_url)
 
             if post is None:
                 await self._publish_fireboard_message(
-                    message_id, guild_id, channel_id, board_channel,
-                    embed, view, reaction_count,
+                    message_id,
+                    guild_id,
+                    channel_id,
+                    board_channel,
+                    content,
+                    embed,
+                    view,
+                    reaction_count,
                 )
                 return
 
@@ -612,11 +624,19 @@ class WordCounterBot(commands.Bot):
                 board_message = board_channel.get_partial_message(
                     post.board_message_id
                 )
-                await board_message.edit(embed=embed, view=view)
+                # Only the content is edited: replacing the embed list would
+                # drop the link preview Discord generated for the URL.
+                await board_message.edit(content=content)
             except discord.NotFound:
                 await self._publish_fireboard_message(
-                    message_id, guild_id, channel_id, board_channel,
-                    embed, view, reaction_count,
+                    message_id,
+                    guild_id,
+                    channel_id,
+                    board_channel,
+                    content,
+                    embed,
+                    view,
+                    reaction_count,
                 )
                 return
             except discord.HTTPException:
@@ -636,12 +656,14 @@ class WordCounterBot(commands.Bot):
         guild_id: int,
         channel_id: int,
         board_channel: discord.TextChannel,
+        content: str,
         embed: discord.Embed,
         view: discord.ui.View,
         reaction_count: int,
     ) -> None:
         try:
             board_message = await board_channel.send(
+                content=content,
                 embed=embed,
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),

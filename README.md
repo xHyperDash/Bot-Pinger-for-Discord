@@ -18,7 +18,7 @@ Bot de Discord en Python que cuenta automáticamente cuántas veces los miembros
 │   ├── config.py         # Carga y validación de configuración desde .env
 │   ├── counter.py        # Detección de palabra (también dentro de otras; ignora mayúsculas y tildes opcionalmente)
 │   ├── database.py       # Persistencia en SQLite (modo WAL, consultas por servidor y usuario)
-│   ├── fireboard.py      # Embeds y detección del emoji de fuego para el fireboard
+│   ├── fireboard.py      # Embeds, enlaces desplegables y detección del emoji de fuego
 │   └── main.py           # Lógica principal de arranque
 └── tests/
     ├── test_bot.py
@@ -49,12 +49,16 @@ Todos los comandos funcionan tanto como **Slash Commands** (`/`) como con **pref
 
 Cuando un mensaje recibe **4 reacciones 🔥** (configurable con `FIREBOARD_THRESHOLD`), el bot lo publica en el canal configurado en `FIREBOARD_CHANNEL_ID` con:
 
+- Una primera línea con el número actual de reacciones (`🔥 7`) y los enlaces del mensaje.
 - Autor y avatar.
 - Texto del mensaje.
-- Número actual de reacciones (se actualiza si suben o bajan).
 - Canal de origen.
 - Primera imagen adjunta y enlaces al resto.
 - Título y botón **“Ir al mensaje”** para saltar al mensaje original.
+
+Los enlaces del mensaje original se copian al texto del post (hasta 3) para que Discord genere su **vista previa nativa**: en YouTube, Vimeo, TikTok o Twitch aparece el reproductor con botón de play directamente en el fireboard. El contador vive en el texto y las actualizaciones solo editan ese texto, así la tarjeta de vídeo no se pierde al subir o bajar reacciones.
+
+Los enlaces envueltos en `<...>` o dentro de bloques de código se respetan y no se despliegan, porque así lo pidió el autor del mensaje.
 
 Reglas:
 
@@ -65,6 +69,7 @@ Reglas:
 - Solo cuentan las reacciones 🔥 (u `FIREBOARD_EMOJI`), no otros emojis.
 - No se escanea historial: solo cuentan las reacciones nuevas mientras el bot está activo.
 - El registro se guarda en SQLite, así que sobrevive a los reinicios.
+- Las tarjetas de vista previa las genera Discord; algunos sitios (X, Instagram, Reddit) pueden no mostrar reproductor sin un servicio externo.
 
 ```env
 FIREBOARD_CHANNEL_ID=1582603665342992516

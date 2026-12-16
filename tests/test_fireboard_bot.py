@@ -16,10 +16,12 @@ class _FakeBoardMessage:
     def __init__(self, message_id: int = 900) -> None:
         self.id = message_id
         self.edits = 0
+        self.edit_kwargs: dict[str, object] = {}
         self.deleted = False
 
     async def edit(self, **kwargs: object) -> None:
         self.edits += 1
+        self.edit_kwargs = kwargs
 
     async def delete(self) -> None:
         self.deleted = True
@@ -54,7 +56,9 @@ class _FakeSourceChannel(discord.TextChannel):
         return self.message
 
 
-def _make_message(count: int) -> SimpleNamespace:
+def _make_message(
+    count: int, content: str = "Mira esto https://youtu.be/abc"
+) -> SimpleNamespace:
     author = SimpleNamespace(
         bot=False,
         display_name="Autor",
@@ -63,12 +67,13 @@ def _make_message(count: int) -> SimpleNamespace:
     channel = SimpleNamespace(mention="#general")
     return SimpleNamespace(
         id=100,
-        content="Hola mundo",
+        content=content,
         jump_url="https://discord.com/channels/1/2/100",
         created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
         author=author,
         channel=channel,
         attachments=[],
+        embeds=[],
         reactions=[SimpleNamespace(emoji="🔥", count=count)],
     )
 
@@ -114,11 +119,19 @@ class FireboardSyncTests(unittest.TestCase):
         self.assertEqual(post.reaction_count, 4)
         self.assertEqual(post.board_message_id, 900)
         self.assertEqual(len(self.board.sent), 1)
+        published = self.board.sent[0]
+        self.assertIn("🔥 **4**", published["content"])
+        self.assertIn("https://youtu.be/abc", published["content"])
+        self.assertIn("embed", published)
 
         self.message.reactions = [SimpleNamespace(emoji="🔥", count=7)]
         self._sync()
 
         self.assertEqual(self.board.board_message.edits, 1)
+        edited = self.board.board_message.edit_kwargs
+        self.assertIn("🔥 **7**", edited["content"])
+        self.assertNotIn("embed", edited)
+        self.assertNotIn("embeds", edited)
         updated = self.db.get_fireboard_post(100)
         assert updated is not None
         self.assertEqual(updated.reaction_count, 7)
@@ -135,6 +148,14 @@ class FireboardSyncTests(unittest.TestCase):
 
         self.assertIsNone(self.db.get_fireboard_post(100))
         self.assertEqual(len(self.board.sent), 0)
+
+    def test_content_without_links_only_has_the_count(self) -> None:
+        self.message = _make_message(4, content="Hola mundo")
+        self.source.message = self.message
+
+        self._sync()
+
+        self.assertEqual(self.board.sent[0]["content"], "🔥 **4**")
 
 
 if __name__ == "__main__":
