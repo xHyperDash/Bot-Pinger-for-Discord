@@ -76,6 +76,49 @@ class WordCountDatabaseTests(unittest.TestCase):
         self.assertEqual(self.db.record_live_occurrence(1, 77, 10, "pan", 2, message_id=5001), 2)
         self.assertEqual(self.db.get_user_count(1, 10, "pan"), 2)
 
+    def test_fireboard_posts_crud(self) -> None:
+        self.assertIsNone(self.db.get_fireboard_post(100))
+
+        self.db.save_fireboard_post(
+            source_message_id=100,
+            guild_id=1,
+            source_channel_id=50,
+            board_message_id=900,
+            reaction_count=4,
+        )
+        post = self.db.get_fireboard_post(100)
+        self.assertIsNotNone(post)
+        assert post is not None
+        self.assertEqual(post.guild_id, 1)
+        self.assertEqual(post.source_channel_id, 50)
+        self.assertEqual(post.board_message_id, 900)
+        self.assertEqual(post.reaction_count, 4)
+
+        self.db.update_fireboard_count(100, 7)
+        updated = self.db.get_fireboard_post(100)
+        assert updated is not None
+        self.assertEqual(updated.reaction_count, 7)
+
+        by_board = self.db.get_fireboard_post_by_board_message(900)
+        assert by_board is not None
+        self.assertEqual(by_board.source_message_id, 100)
+
+        self.db.save_fireboard_post(
+            source_message_id=100,
+            guild_id=1,
+            source_channel_id=50,
+            board_message_id=901,
+            reaction_count=8,
+        )
+        replaced = self.db.get_fireboard_post(100)
+        assert replaced is not None
+        self.assertEqual(replaced.board_message_id, 901)
+        self.assertEqual(replaced.reaction_count, 8)
+        self.assertIsNone(self.db.get_fireboard_post_by_board_message(900))
+
+        self.db.delete_fireboard_post(100)
+        self.assertIsNone(self.db.get_fireboard_post(100))
+
 
 if __name__ == "__main__":
     unittest.main()

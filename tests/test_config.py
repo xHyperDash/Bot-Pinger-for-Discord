@@ -42,6 +42,47 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.owner_ids, frozenset({111, 222}))
         self.assertEqual(config.ping_allowed_ids, frozenset({333, 444}))
 
+    def test_parses_fireboard_settings(self) -> None:
+        env = {
+            "DISCORD_TOKEN": "token-de-prueba",
+            "TARGET_WORD": "chamba",
+            "FIREBOARD_CHANNEL_ID": "1582603665342992516",
+            "FIREBOARD_THRESHOLD": "7",
+            "FIREBOARD_EMOJI": "🔥",
+        }
+        with patch("src.config.load_dotenv"), patch.dict(os.environ, env, clear=True):
+            config = load_config()
+
+        self.assertEqual(config.fireboard_channel_id, 1582603665342992516)
+        self.assertEqual(config.fireboard_threshold, 7)
+        self.assertEqual(config.fireboard_emoji, "🔥")
+
+    def test_fireboard_is_disabled_by_default(self) -> None:
+        env = {
+            "DISCORD_TOKEN": "token-de-prueba",
+            "TARGET_WORD": "chamba",
+        }
+        with patch("src.config.load_dotenv"), patch.dict(os.environ, env, clear=True):
+            config = load_config()
+
+        self.assertIsNone(config.fireboard_channel_id)
+        self.assertEqual(config.fireboard_threshold, 4)
+        self.assertEqual(config.fireboard_emoji, "🔥")
+
+    def test_rejects_invalid_fireboard_threshold(self) -> None:
+        for value in ("0", "-3", "abc"):
+            with self.subTest(value=value):
+                env = {
+                    "DISCORD_TOKEN": "token-de-prueba",
+                    "TARGET_WORD": "chamba",
+                    "FIREBOARD_THRESHOLD": value,
+                }
+                with patch("src.config.load_dotenv"), patch.dict(
+                    os.environ, env, clear=True
+                ):
+                    with self.assertRaises(ValueError):
+                        load_config()
+
 
 if __name__ == "__main__":
     unittest.main()

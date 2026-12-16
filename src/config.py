@@ -38,6 +38,12 @@ def _parse_positive_int(raw_value: str | None, default: int, name: str) -> int:
     return value
 
 
+def _parse_optional_int(raw_value: str | None) -> int | None:
+    if raw_value is None or not raw_value.strip():
+        return None
+    return int(raw_value.strip())
+
+
 def _parse_non_negative_int(raw_value: str | None, default: int, name: str) -> int:
     if raw_value is None or not raw_value.strip():
         return default
@@ -74,6 +80,9 @@ class BotConfig:
     allowed_channel_ids: frozenset[int] = frozenset()
     owner_ids: frozenset[int] = frozenset()
     ping_allowed_ids: frozenset[int] = frozenset()
+    fireboard_channel_id: int | None = None
+    fireboard_threshold: int = 4
+    fireboard_emoji: str = "🔥"
 
 
 def load_config() -> BotConfig:
@@ -101,6 +110,13 @@ def load_config() -> BotConfig:
     allowed_channel_ids = _parse_int_set(os.getenv("ALLOWED_CHANNEL_IDS"))
     owner_ids = _parse_int_set(os.getenv("OWNER_IDS"))
     ping_allowed_ids = _parse_int_set(os.getenv("PING_ALLOWED"))
+    fireboard_channel_id = _parse_optional_int(os.getenv("FIREBOARD_CHANNEL_ID"))
+    fireboard_threshold = _parse_positive_int(
+        os.getenv("FIREBOARD_THRESHOLD"),
+        default=4,
+        name="FIREBOARD_THRESHOLD",
+    )
+    fireboard_emoji = (os.getenv("FIREBOARD_EMOJI") or "🔥").strip() or "🔥"
 
     return BotConfig(
         discord_token=discord_token,
@@ -113,4 +129,7 @@ def load_config() -> BotConfig:
         allowed_channel_ids=allowed_channel_ids,
         owner_ids=owner_ids,
         ping_allowed_ids=ping_allowed_ids,
+        fireboard_channel_id=fireboard_channel_id,
+        fireboard_threshold=fireboard_threshold,
+        fireboard_emoji=fireboard_emoji,
     )

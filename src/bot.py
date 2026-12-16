@@ -17,7 +17,13 @@ from discord.ext import commands
 
 from src.config import BotConfig
 from src.counter import WordCounter, crossed_milestone
-from src.database import WordCountDatabase
+from src.database import FireboardPost, WordCountDatabase
+from src.fireboard import (
+    build_fireboard_embed,
+    build_fireboard_view,
+    count_fire_reactions,
+    is_fire_emoji,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +37,8 @@ _REMOVE_MAX_MESSAGES = 500
 _REMOVE_MAX_SCANNED = 5000
 _REMOVE_BULK_DAYS = 13
 _MENTION_RE = re.compile(r"^<@!?(\d+)>$")
+
+_FIREBOARD_DEBOUNCE_SECONDS = 2.0
 
 # Callback used while scanning a channel: receives the messages scanned, the
 # occurrences found so far in that channel and an approximate channel progress
@@ -142,6 +150,11 @@ class WordCounterBot(commands.Bot):
         self._scan_stop_events: dict[int, asyncio.Event] = {}
         self._active_ping: _PingSession | None = None
         self._ping_lock = asyncio.Lock()
+        self._fireboard_pending: dict[int, asyncio.Task[None]] = {}
+        self._fireboard_dirty: set[int] = set()
+        self._fireboard_locks: dict[int, asyncio.Lock] = {}
+        self._fireboard_shutting_down = False
+        self._fireboard_channel_warned = False
         self._register_commands()
         self._command_names = self._collect_command_names()
 
@@ -305,6 +318,13 @@ class WordCounterBot(commands.Bot):
 
     async def close(self) -> None:
         await self._stop_active_ping()
+        self._fireboard_shutting_down = True
+        pending = list(self._fireboard_pending.values())
+        self._fireboard_pending.clear()
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         await super().close()
 
     async def setup_hook(self) -> None:
@@ -321,6 +341,12 @@ class WordCounterBot(commands.Bot):
             "Contando la palabra configurada en %d servidor(es).",
             len(self.guilds),
         )
+        if self.config.fireboard_channel_id is not None:
+            logger.info(
+                "Fireboard activo en el canal %s (umbral %d reacciones).",
+                self.config.fireboard_channel_id,
+                self.config.fireboard_threshold,
+            )
 
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or message.guild is None:
@@ -368,6 +394,333 @@ class WordCounterBot(commands.Bot):
                             message.channel.id,
                             exc,
                         )
+
+    # ------------------------------------------------------------------
+    # Fireboard
+    # ------------------------------------------------------------------
+    def _fireboard_enabled(self) -> bool:
+        return self.config.fireboard_channel_id is not None
+
+    def _track_fireboard_reaction(
+        self, payload: discord.RawReactionActionEvent
+    ) -> bool:
+        if not self._fireboard_enabled() or payload.guild_id is None:
+            return False
+        if payload.channel_id == self.config.fireboard_channel_id:
+            return False
+        return is_fire_emoji(payload.emoji, self.config.fireboard_emoji)
+
+    async def on_raw_reaction_add(
+        self, payload: discord.RawReactionActionEvent
+    ) -> None:
+        if self._track_fireboard_reaction(payload):
+            self._schedule_fireboard_sync(
+                payload.message_id, payload.channel_id, payload.guild_id
+            )
+
+    async def on_raw_reaction_remove(
+        self, payload: discord.RawReactionActionEvent
+    ) -> None:
+        if self._track_fireboard_reaction(payload):
+            self._schedule_fireboard_sync(
+                payload.message_id, payload.channel_id, payload.guild_id
+            )
+
+    async def on_raw_reaction_clear(
+        self, payload: discord.RawReactionClearEvent
+    ) -> None:
+        if not self._fireboard_enabled() or payload.guild_id is None:
+            return
+        if payload.channel_id == self.config.fireboard_channel_id:
+            return
+        self._schedule_fireboard_sync(
+            payload.message_id, payload.channel_id, payload.guild_id
+        )
+
+    async def on_raw_reaction_clear_emoji(
+        self, payload: discord.RawReactionClearEmojiEvent
+    ) -> None:
+        if not self._fireboard_enabled() or payload.guild_id is None:
+            return
+        if payload.channel_id == self.config.fireboard_channel_id:
+            return
+        if not is_fire_emoji(payload.emoji, self.config.fireboard_emoji):
+            return
+        self._schedule_fireboard_sync(
+            payload.message_id, payload.channel_id, payload.guild_id
+        )
+
+    async def on_raw_message_delete(
+        self, payload: discord.RawMessageDeleteEvent
+    ) -> None:
+        if not self._fireboard_enabled():
+            return
+
+        if payload.channel_id == self.config.fireboard_channel_id:
+            post = await asyncio.to_thread(
+                self.db.get_fireboard_post_by_board_message, payload.message_id
+            )
+            if post is not None:
+                await asyncio.to_thread(
+                    self.db.delete_fireboard_post, post.source_message_id
+                )
+                self._schedule_fireboard_sync(
+                    post.source_message_id,
+                    post.source_channel_id,
+                    post.guild_id,
+                )
+            return
+
+        await self._remove_fireboard_entry(payload.message_id)
+
+    async def on_raw_bulk_message_delete(
+        self, payload: discord.RawBulkMessageDeleteEvent
+    ) -> None:
+        if not self._fireboard_enabled():
+            return
+
+        for message_id in payload.message_ids:
+            if payload.channel_id == self.config.fireboard_channel_id:
+                post = await asyncio.to_thread(
+                    self.db.get_fireboard_post_by_board_message, message_id
+                )
+                if post is not None:
+                    await asyncio.to_thread(
+                        self.db.delete_fireboard_post, post.source_message_id
+                    )
+                    self._schedule_fireboard_sync(
+                        post.source_message_id,
+                        post.source_channel_id,
+                        post.guild_id,
+                    )
+            else:
+                await self._remove_fireboard_entry(message_id)
+
+    def _schedule_fireboard_sync(
+        self, message_id: int, channel_id: int, guild_id: int
+    ) -> None:
+        self._fireboard_dirty.add(message_id)
+        if message_id in self._fireboard_pending:
+            return
+
+        task = asyncio.create_task(
+            self._fireboard_worker(message_id, channel_id, guild_id)
+        )
+        self._fireboard_pending[message_id] = task
+
+    async def _fireboard_worker(
+        self, message_id: int, channel_id: int, guild_id: int
+    ) -> None:
+        try:
+            while True:
+                await asyncio.sleep(_FIREBOARD_DEBOUNCE_SECONDS)
+                self._fireboard_dirty.discard(message_id)
+                try:
+                    await self._sync_fireboard(message_id, channel_id, guild_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Error actualizando el fireboard del mensaje %s",
+                        message_id,
+                    )
+                if message_id not in self._fireboard_dirty:
+                    break
+        finally:
+            self._fireboard_pending.pop(message_id, None)
+            if (
+                message_id in self._fireboard_dirty
+                and not self._fireboard_shutting_down
+            ):
+                self._schedule_fireboard_sync(message_id, channel_id, guild_id)
+
+    async def _sync_fireboard(
+        self, message_id: int, channel_id: int, guild_id: int
+    ) -> None:
+        if not self._fireboard_enabled():
+            return
+
+        lock = self._fireboard_locks.setdefault(message_id, asyncio.Lock())
+        async with lock:
+            try:
+                source_channel = self.get_channel(channel_id)
+                if source_channel is None:
+                    source_channel = await self.fetch_channel(channel_id)
+            except discord.HTTPException:
+                return
+
+            if not isinstance(source_channel, (discord.TextChannel, discord.Thread)):
+                return
+            if source_channel.guild.id != guild_id:
+                return
+            if source_channel.is_nsfw():
+                return
+
+            try:
+                message = await source_channel.fetch_message(message_id)
+            except discord.NotFound:
+                await self._remove_fireboard_entry_locked(message_id)
+                return
+            except discord.Forbidden:
+                return
+            except discord.HTTPException:
+                logger.warning(
+                    "No se pudo leer el mensaje %s para el fireboard",
+                    message_id,
+                )
+                return
+
+            if message.author.bot:
+                return
+
+            reaction_count = count_fire_reactions(
+                message, self.config.fireboard_emoji
+            )
+            post = await asyncio.to_thread(
+                self.db.get_fireboard_post, message_id
+            )
+
+            if reaction_count < self.config.fireboard_threshold:
+                if post is not None:
+                    await self._remove_fireboard_entry_locked(message_id, post)
+                return
+
+            if post is not None and post.reaction_count == reaction_count:
+                return
+
+            board_channel = await self._get_fireboard_channel()
+            if board_channel is None:
+                return
+            if board_channel.guild.id != guild_id:
+                return
+
+            embed = build_fireboard_embed(
+                message,
+                reaction_count,
+                emoji=self.config.fireboard_emoji,
+            )
+            view = build_fireboard_view(message.jump_url)
+
+            if post is None:
+                await self._publish_fireboard_message(
+                    message_id, guild_id, channel_id, board_channel,
+                    embed, view, reaction_count,
+                )
+                return
+
+            try:
+                board_message = board_channel.get_partial_message(
+                    post.board_message_id
+                )
+                await board_message.edit(embed=embed, view=view)
+            except discord.NotFound:
+                await self._publish_fireboard_message(
+                    message_id, guild_id, channel_id, board_channel,
+                    embed, view, reaction_count,
+                )
+                return
+            except discord.HTTPException:
+                logger.exception(
+                    "No se pudo actualizar el fireboard del mensaje %s",
+                    message_id,
+                )
+                return
+
+            await asyncio.to_thread(
+                self.db.update_fireboard_count, message_id, reaction_count
+            )
+
+    async def _publish_fireboard_message(
+        self,
+        message_id: int,
+        guild_id: int,
+        channel_id: int,
+        board_channel: discord.TextChannel,
+        embed: discord.Embed,
+        view: discord.ui.View,
+        reaction_count: int,
+    ) -> None:
+        try:
+            board_message = await board_channel.send(
+                embed=embed,
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            logger.exception(
+                "No se pudo publicar el mensaje %s en el fireboard",
+                message_id,
+            )
+            return
+
+        await asyncio.to_thread(
+            self.db.save_fireboard_post,
+            message_id,
+            guild_id,
+            channel_id,
+            board_message.id,
+            reaction_count,
+        )
+
+    async def _get_fireboard_channel(self) -> discord.TextChannel | None:
+        channel_id = self.config.fireboard_channel_id
+        if channel_id is None:
+            return None
+
+        channel = self.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(channel_id)
+            except discord.HTTPException:
+                if not self._fireboard_channel_warned:
+                    logger.warning(
+                        "No se pudo obtener el canal del fireboard (%s)",
+                        channel_id,
+                    )
+                    self._fireboard_channel_warned = True
+                return None
+
+        if not isinstance(channel, discord.TextChannel):
+            if not self._fireboard_channel_warned:
+                logger.warning(
+                    "El canal del fireboard (%s) no es un canal de texto",
+                    channel_id,
+                )
+                self._fireboard_channel_warned = True
+            return None
+        return channel
+
+    async def _remove_fireboard_entry(
+        self, message_id: int, post: FireboardPost | None = None
+    ) -> None:
+        lock = self._fireboard_locks.setdefault(message_id, asyncio.Lock())
+        async with lock:
+            await self._remove_fireboard_entry_locked(message_id, post)
+
+    async def _remove_fireboard_entry_locked(
+        self, message_id: int, post: FireboardPost | None = None
+    ) -> None:
+        if post is None:
+            post = await asyncio.to_thread(
+                self.db.get_fireboard_post, message_id
+            )
+        if post is None:
+            return
+
+        board_channel = await self._get_fireboard_channel()
+        if board_channel is not None:
+            try:
+                partial = board_channel.get_partial_message(post.board_message_id)
+                await partial.delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException:
+                logger.warning(
+                    "No se pudo borrar el mensaje del fireboard %s",
+                    post.board_message_id,
+                )
+
+        await asyncio.to_thread(self.db.delete_fireboard_post, message_id)
 
     async def _send_total_embed(self, ctx: commands.Context) -> None:
         assert ctx.guild is not None

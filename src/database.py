@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
 from threading import Lock
+
+
+@dataclass(frozen=True)
+class FireboardPost:
+    """A message that has been published to the fireboard."""
+
+    source_message_id: int
+    guild_id: int
+    source_channel_id: int
+    board_message_id: int
+    reaction_count: int
 
 
 class WordCountDatabase:
@@ -64,6 +76,25 @@ class WordCountDatabase:
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (guild_id, channel_id, word)
                 );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fireboard_posts (
+                    source_message_id INTEGER PRIMARY KEY,
+                    guild_id INTEGER NOT NULL,
+                    source_channel_id INTEGER NOT NULL,
+                    board_message_id INTEGER NOT NULL,
+                    reaction_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_fireboard_board_message
+                ON fireboard_posts (board_message_id);
                 """
             )
 
@@ -285,6 +316,95 @@ class WordCountDatabase:
                 (guild_id, word, limit),
             ).fetchall()
             return [(int(user_id), int(count)) for user_id, count in rows]
+
+    def get_fireboard_post(self, source_message_id: int) -> FireboardPost | None:
+        """Return the fireboard entry for a source message, if it exists."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT source_message_id, guild_id, source_channel_id,
+                       board_message_id, reaction_count
+                FROM fireboard_posts
+                WHERE source_message_id = ?;
+                """,
+                (source_message_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return FireboardPost(*(int(value) for value in row))
+
+    def get_fireboard_post_by_board_message(
+        self, board_message_id: int
+    ) -> FireboardPost | None:
+        """Return the fireboard entry that points to a board message."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT source_message_id, guild_id, source_channel_id,
+                       board_message_id, reaction_count
+                FROM fireboard_posts
+                WHERE board_message_id = ?;
+                """,
+                (board_message_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return FireboardPost(*(int(value) for value in row))
+
+    def save_fireboard_post(
+        self,
+        source_message_id: int,
+        guild_id: int,
+        source_channel_id: int,
+        board_message_id: int,
+        reaction_count: int,
+    ) -> None:
+        """Insert or update the fireboard entry for a source message."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO fireboard_posts (
+                    source_message_id, guild_id, source_channel_id,
+                    board_message_id, reaction_count, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(source_message_id) DO UPDATE SET
+                    guild_id = excluded.guild_id,
+                    source_channel_id = excluded.source_channel_id,
+                    board_message_id = excluded.board_message_id,
+                    reaction_count = excluded.reaction_count,
+                    updated_at = CURRENT_TIMESTAMP;
+                """,
+                (
+                    source_message_id,
+                    guild_id,
+                    source_channel_id,
+                    board_message_id,
+                    reaction_count,
+                ),
+            )
+
+    def update_fireboard_count(
+        self, source_message_id: int, reaction_count: int
+    ) -> None:
+        """Update the stored reaction count for a fireboard entry."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE fireboard_posts
+                SET reaction_count = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE source_message_id = ?;
+                """,
+                (reaction_count, source_message_id),
+            )
+
+    def delete_fireboard_post(self, source_message_id: int) -> None:
+        """Remove the fireboard entry for a source message."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM fireboard_posts WHERE source_message_id = ?;",
+                (source_message_id,),
+            )
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""

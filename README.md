@@ -18,12 +18,15 @@ Bot de Discord en Python que cuenta automáticamente cuántas veces los miembros
 │   ├── config.py         # Carga y validación de configuración desde .env
 │   ├── counter.py        # Detección de palabra (también dentro de otras; ignora mayúsculas y tildes opcionalmente)
 │   ├── database.py       # Persistencia en SQLite (modo WAL, consultas por servidor y usuario)
+│   ├── fireboard.py      # Embeds y detección del emoji de fuego para el fireboard
 │   └── main.py           # Lógica principal de arranque
 └── tests/
     ├── test_bot.py
     ├── test_config.py
     ├── test_counter.py
-    └── test_database.py
+    ├── test_database.py
+    ├── test_fireboard.py
+    └── test_fireboard_bot.py
 ```
 
 ## Comandos disponibles
@@ -41,6 +44,36 @@ Todos los comandos funcionan tanto como **Slash Commands** (`/`) como con **pref
 - `/ayuda` o `!ayuda`: lista los comandos disponibles.
 
 > La(s) palabra(s) objetivo (`TARGET_WORD`, separadas por coma si son varias) solo se definen en `.env`; ningún usuario puede modificarlas desde Discord. La palabra se cuenta también cuando está pegada a otro texto (por ejemplo, `chamba` cuenta dentro de `michamba` o `chamba123`).
+
+## Fireboard
+
+Cuando un mensaje recibe **4 reacciones 🔥** (configurable con `FIREBOARD_THRESHOLD`), el bot lo publica en el canal configurado en `FIREBOARD_CHANNEL_ID` con:
+
+- Autor y avatar.
+- Texto del mensaje.
+- Número actual de reacciones (se actualiza si suben o bajan).
+- Canal de origen.
+- Primera imagen adjunta y enlaces al resto.
+- Título y botón **“Ir al mensaje”** para saltar al mensaje original.
+
+Reglas:
+
+- Si el mensaje baja de 4 reacciones, se retira del fireboard.
+- Si vuelve a 4, se publica de nuevo.
+- Si se borra el mensaje original, se borra también el post del fireboard.
+- Se ignoran mensajes de bots, canales NSFW y el propio canal del fireboard.
+- Solo cuentan las reacciones 🔥 (u `FIREBOARD_EMOJI`), no otros emojis.
+- No se escanea historial: solo cuentan las reacciones nuevas mientras el bot está activo.
+- El registro se guarda en SQLite, así que sobrevive a los reinicios.
+
+```env
+FIREBOARD_CHANNEL_ID=1582603665342992516
+FIREBOARD_THRESHOLD=4
+FIREBOARD_EMOJI=🔥
+```
+
+Permisos del bot en el canal del fireboard: **Ver canal**, **Enviar mensajes**, **Insertar enlaces** y **Leer historial**. En los canales de origen necesita **Ver canal** y **Leer historial**.
+
 
 ## Configuración
 
@@ -86,6 +119,8 @@ Pasos:
    - `COMMAND_PREFIX` (opcional, por defecto `!`)
    - `OWNER_IDS` (para `/escanear`)
    - `PING_ALLOWED` (usuarios que pueden usar `!ping`, además del dueño)
+   - `FIREBOARD_CHANNEL_ID` (canal del fireboard; vacío lo desactiva)
+   - `FIREBOARD_THRESHOLD`, `FIREBOARD_EMOJI` (opcionales, por defecto `4` y `🔥`)
    - `ANNOUNCE_EVERY`, `TOP_LIMIT`, `IGNORE_ACCENTS`, `ALLOWED_CHANNEL_IDS` (opcionales)
 4. Inicia el deployment y revisa la consola: debe instalar `requirements.txt`, crear `data/word_counts.db` y mostrar `Bot conectado como ...`.
 5. Descarga el archivo `data/word_counts.db` de vez en cuando como copia de seguridad.
