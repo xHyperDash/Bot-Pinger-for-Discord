@@ -20,6 +20,9 @@ _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _URL_TRAILING_CHARS = ").,;:!?*_~]}\"'"
 _NO_TEXT_PLACEHOLDER = "*(mensaje sin texto)*"
 
+_PLAYABLE_VIDEO_TYPES = ("video/mp4", "video/webm", "video/quicktime")
+_PLAYABLE_VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".m4v")
+
 
 def _normalize_configured_emoji(value: str) -> str:
     """Normalize ``<:name:id>`` / ``<a:name:id>`` into ``name:id``."""
@@ -167,6 +170,32 @@ def _is_image(attachment: discord.Attachment) -> bool:
     return attachment.filename.lower().endswith(_IMAGE_EXTENSIONS)
 
 
+def _is_playable_video(attachment: discord.Attachment) -> bool:
+    content_type = (attachment.content_type or "").split(";")[0].strip().lower()
+    if content_type in _PLAYABLE_VIDEO_TYPES:
+        return True
+    return attachment.filename.lower().endswith(_PLAYABLE_VIDEO_EXTENSIONS)
+
+
+def select_video_attachment(
+    message: discord.Message, max_bytes: int
+) -> discord.Attachment | None:
+    """Return the first video attachment that Discord can play and upload.
+
+    ``max_bytes`` of 0 disables the feature. The first video is the one that
+    is re-uploaded to the fireboard so Discord renders its native player.
+    """
+    if max_bytes <= 0:
+        return None
+    for attachment in getattr(message, "attachments", None) or []:
+        if not _is_playable_video(attachment):
+            continue
+        if attachment.size > max_bytes:
+            continue
+        return attachment
+    return None
+
+
 def _build_description(message: discord.Message) -> str:
     """Return the quoted text, using a placeholder when only links remain."""
     raw = (getattr(message, "content", "") or "").strip()
@@ -184,12 +213,16 @@ def build_fireboard_embed(
     message: discord.Message,
     *,
     emoji: str = DEFAULT_FIRE_EMOJI,
+    skip_attachment: discord.Attachment | None = None,
 ) -> discord.Embed:
     """Build the embed published in the fireboard for a source message.
 
     The reaction count lives in the message content, not in the embed, so
     updating it never replaces the embed list and Discord keeps the native
     link preview (the playable video card) alive.
+
+    ``skip_attachment`` is left out of the embed, used for the video that is
+    re-uploaded as a real file so it is not also listed as a link.
     """
     embed = discord.Embed(
         title=f"{_display_emoji(emoji)} Mensaje destacado",
@@ -208,7 +241,11 @@ def build_fireboard_embed(
         inline=True,
     )
 
-    attachments = list(message.attachments)
+    attachments = [
+        item
+        for item in message.attachments
+        if skip_attachment is None or item.id != skip_attachment.id
+    ]
     images = [item for item in attachments if _is_image(item)]
     first_image = images[0] if images else None
     if first_image is not None:

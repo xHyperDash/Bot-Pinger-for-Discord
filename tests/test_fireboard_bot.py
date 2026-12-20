@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timezone
+import io
 from types import SimpleNamespace
 import unittest
 
@@ -27,9 +28,29 @@ class _FakeBoardMessage:
         self.deleted = True
 
 
+class _FakeAttachment:
+    def __init__(
+        self,
+        filename: str = "clip.mp4",
+        content_type: str | None = "video/mp4",
+        size: int = 1024,
+        attachment_id: int = 1,
+    ) -> None:
+        self.id = attachment_id
+        self.filename = filename
+        self.content_type = content_type
+        self.size = size
+        self.url = f"https://cdn.example/{filename}"
+        self.to_file_calls = 0
+
+    async def to_file(self) -> discord.File:
+        self.to_file_calls += 1
+        return discord.File(io.BytesIO(b"fake-video"), filename=self.filename)
+
+
 class _FakeBoardChannel:
     def __init__(self) -> None:
-        self.guild = SimpleNamespace(id=1)
+        self.guild = SimpleNamespace(id=1, filesize_limit=10 * 1024 * 1024)
         self.sent: list[dict[str, object]] = []
         self.board_message = _FakeBoardMessage()
 
@@ -57,7 +78,9 @@ class _FakeSourceChannel(discord.TextChannel):
 
 
 def _make_message(
-    count: int, content: str = "Mira esto https://youtu.be/abc"
+    count: int,
+    content: str = "Mira esto https://youtu.be/abc",
+    attachments: list[object] | None = None,
 ) -> SimpleNamespace:
     author = SimpleNamespace(
         bot=False,
@@ -72,7 +95,7 @@ def _make_message(
         created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
         author=author,
         channel=channel,
-        attachments=[],
+        attachments=list(attachments or []),
         embeds=[],
         reactions=[SimpleNamespace(emoji="🔥", count=count)],
     )
@@ -156,6 +179,60 @@ class FireboardSyncTests(unittest.TestCase):
         self._sync()
 
         self.assertEqual(self.board.sent[0]["content"], "🔥 **4**")
+
+    def test_publishes_video_as_native_attachment(self) -> None:
+        video = _FakeAttachment()
+        self.message = _make_message(4, attachments=[video])
+        self.source.message = self.message
+
+        self._sync()
+
+        sent = self.board.sent[0]
+        uploaded = sent["file"]
+        self.assertIsInstance(uploaded, discord.File)
+        assert isinstance(uploaded, discord.File)
+        self.assertEqual(uploaded.filename, "clip.mp4")
+        self.assertEqual(video.to_file_calls, 1)
+        fields = {field.name: field.value for field in sent["embed"].fields}
+        self.assertNotIn("Adjuntos", fields)
+
+        self.message.reactions = [SimpleNamespace(emoji="🔥", count=5)]
+        self._sync()
+
+        edited = self.board.board_message.edit_kwargs
+        self.assertNotIn("file", edited)
+        self.assertNotIn("embed", edited)
+        self.assertEqual(video.to_file_calls, 1)
+
+    def test_video_over_limit_is_listed_as_link_instead(self) -> None:
+        video = _FakeAttachment(size=50 * 1024 * 1024)
+        self.message = _make_message(4, attachments=[video])
+        self.source.message = self.message
+
+        self._sync()
+
+        sent = self.board.sent[0]
+        self.assertIsNone(sent["file"])
+        self.assertEqual(video.to_file_calls, 0)
+        fields = {field.name: field.value for field in sent["embed"].fields}
+        self.assertIn("clip.mp4", fields["Adjuntos"])
+
+    def test_video_disabled_with_zero_limit(self) -> None:
+        self.bot.config = BotConfig(
+            discord_token="x",
+            target_words=("test",),
+            fireboard_channel_id=999,
+            fireboard_threshold=4,
+            fireboard_max_video_mb=0,
+        )
+        video = _FakeAttachment()
+        self.message = _make_message(4, attachments=[video])
+        self.source.message = self.message
+
+        self._sync()
+
+        self.assertIsNone(self.board.sent[0]["file"])
+        self.assertEqual(video.to_file_calls, 0)
 
 
 if __name__ == "__main__":

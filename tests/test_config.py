@@ -57,6 +57,43 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.fireboard_threshold, 7)
         self.assertEqual(config.fireboard_emoji, "🔥")
 
+    def test_parses_fireboard_video_limit(self) -> None:
+        env = {
+            "DISCORD_TOKEN": "token-de-prueba",
+            "TARGET_WORD": "chamba",
+            "FIREBOARD_MAX_VIDEO_MB": "25",
+        }
+        with patch("src.config.load_dotenv"), patch.dict(os.environ, env, clear=True):
+            config = load_config()
+
+        self.assertEqual(config.fireboard_max_video_mb, 25)
+
+    def test_fireboard_video_limit_defaults_and_can_be_disabled(self) -> None:
+        base = {
+            "DISCORD_TOKEN": "token-de-prueba",
+            "TARGET_WORD": "chamba",
+        }
+        with patch("src.config.load_dotenv"), patch.dict(os.environ, base, clear=True):
+            self.assertEqual(load_config().fireboard_max_video_mb, 10)
+
+        env = dict(base, FIREBOARD_MAX_VIDEO_MB="0")
+        with patch("src.config.load_dotenv"), patch.dict(os.environ, env, clear=True):
+            self.assertEqual(load_config().fireboard_max_video_mb, 0)
+
+    def test_rejects_invalid_fireboard_video_limit(self) -> None:
+        for value in ("-1", "abc"):
+            with self.subTest(value=value):
+                env = {
+                    "DISCORD_TOKEN": "token-de-prueba",
+                    "TARGET_WORD": "chamba",
+                    "FIREBOARD_MAX_VIDEO_MB": value,
+                }
+                with patch("src.config.load_dotenv"), patch.dict(
+                    os.environ, env, clear=True
+                ):
+                    with self.assertRaises(ValueError):
+                        load_config()
+
     def test_fireboard_is_disabled_by_default(self) -> None:
         env = {
             "DISCORD_TOKEN": "token-de-prueba",

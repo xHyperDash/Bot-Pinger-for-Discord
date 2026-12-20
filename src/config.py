@@ -83,6 +83,7 @@ class BotConfig:
     fireboard_channel_id: int | None = None
     fireboard_threshold: int = 4
     fireboard_emoji: str = "🔥"
+    fireboard_max_video_mb: int = 10
 
 
 def load_config() -> BotConfig:
@@ -117,6 +118,11 @@ def load_config() -> BotConfig:
         name="FIREBOARD_THRESHOLD",
     )
     fireboard_emoji = (os.getenv("FIREBOARD_EMOJI") or "🔥").strip() or "🔥"
+    fireboard_max_video_mb = _parse_non_negative_int(
+        os.getenv("FIREBOARD_MAX_VIDEO_MB"),
+        default=10,
+        name="FIREBOARD_MAX_VIDEO_MB",
+    )
 
     return BotConfig(
         discord_token=discord_token,
@@ -132,4 +138,5 @@ def load_config() -> BotConfig:
         fireboard_channel_id=fireboard_channel_id,
         fireboard_threshold=fireboard_threshold,
         fireboard_emoji=fireboard_emoji,
+        fireboard_max_video_mb=fireboard_max_video_mb,
     )

@@ -13,6 +13,7 @@ from src.fireboard import (
     count_fire_reactions,
     extract_preview_urls,
     is_fire_emoji,
+    select_video_attachment,
     truncate,
 )
 
@@ -155,6 +156,76 @@ class ExtractPreviewUrlsTests(unittest.TestCase):
         )
 
 
+class VideoAttachmentTests(unittest.TestCase):
+    def _attachment(
+        self,
+        filename: str,
+        content_type: str | None,
+        size: int = 1024,
+        attachment_id: int = 1,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=attachment_id,
+            filename=filename,
+            content_type=content_type,
+            size=size,
+            url=f"https://cdn.example/{filename}",
+        )
+
+    def _message(self, *attachments: object) -> SimpleNamespace:
+        return SimpleNamespace(attachments=list(attachments))
+
+    def test_selects_video_by_content_type(self) -> None:
+        video = self._attachment("clip.bin", "video/mp4")
+        self.assertIs(
+            select_video_attachment(self._message(video), 10_000_000), video
+        )
+
+    def test_selects_video_by_extension_without_content_type(self) -> None:
+        for filename in ("clip.mp4", "clip.WEBM", "clip.mov", "clip.m4v"):
+            with self.subTest(filename=filename):
+                video = self._attachment(filename, None)
+                self.assertIs(
+                    select_video_attachment(self._message(video), 10_000_000),
+                    video,
+                )
+
+    def test_ignores_images_and_documents(self) -> None:
+        image = self._attachment("foto.png", "image/png", attachment_id=1)
+        pdf = self._attachment("doc.pdf", "application/pdf", attachment_id=2)
+        self.assertIsNone(
+            select_video_attachment(self._message(image, pdf), 10_000_000)
+        )
+
+    def test_ignores_videos_that_are_too_big(self) -> None:
+        video = self._attachment("clip.mp4", "video/mp4", size=20_000_000)
+        self.assertIsNone(select_video_attachment(self._message(video), 10_000_000))
+        self.assertIs(
+            select_video_attachment(self._message(video), 20_000_000), video
+        )
+
+    def test_zero_limit_disables_video(self) -> None:
+        video = self._attachment("clip.mp4", "video/mp4")
+        self.assertIsNone(select_video_attachment(self._message(video), 0))
+
+    def test_returns_first_eligible_video(self) -> None:
+        small = self._attachment("small.mp4", "video/mp4", size=100, attachment_id=1)
+        big = self._attachment(
+            "big.mp4", "video/mp4", size=50_000_000, attachment_id=2
+        )
+        other = self._attachment("other.webm", "video/webm", size=200, attachment_id=3)
+        self.assertIs(
+            select_video_attachment(self._message(small, big, other), 10_000_000),
+            small,
+        )
+        self.assertIs(
+            select_video_attachment(self._message(big, other), 10_000_000), other
+        )
+
+    def test_no_attachments(self) -> None:
+        self.assertIsNone(select_video_attachment(self._message(), 10_000_000))
+
+
 class ContentTests(unittest.TestCase):
     def test_count_only(self) -> None:
         self.assertEqual(build_fireboard_content(7), "🔥 **7**")
@@ -249,6 +320,27 @@ class EmbedTests(unittest.TestCase):
         fields = {field.name: field.value for field in embed.fields}
         self.assertIn("doc.pdf", fields["Adjuntos"])
         self.assertIn("img2.jpg", fields["Adjuntos"])
+
+    def test_skip_attachment_is_not_listed_as_link(self) -> None:
+        video = SimpleNamespace(
+            id=9,
+            url="https://cdn.example/clip.mp4",
+            content_type="video/mp4",
+            filename="clip.mp4",
+        )
+        pdf = SimpleNamespace(
+            id=10,
+            url="https://cdn.example/doc.pdf",
+            content_type="application/pdf",
+            filename="doc.pdf",
+        )
+        embed = build_fireboard_embed(  # type: ignore[arg-type]
+            self._message(attachments=[video, pdf]),
+            skip_attachment=video,
+        )
+        fields = {field.name: field.value for field in embed.fields}
+        self.assertNotIn("clip.mp4", fields["Adjuntos"])
+        self.assertIn("doc.pdf", fields["Adjuntos"])
 
     def test_custom_emoji_in_title(self) -> None:
         embed = build_fireboard_embed(  # type: ignore[arg-type]

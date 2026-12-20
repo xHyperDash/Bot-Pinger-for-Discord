@@ -53,12 +53,15 @@ Cuando un mensaje recibe **4 reacciones 🔥** (configurable con `FIREBOARD_THRE
 - Autor y avatar.
 - Texto del mensaje.
 - Canal de origen.
-- Primera imagen adjunta y enlaces al resto.
+- **Videos adjuntos**: el bot descarga el primer video del mensaje (mp4, webm, mov o m4v) y lo vuelve a subir al post, para que se vea con el **reproductor nativo de Discord**.
+- Primera imagen adjunta y enlaces al resto de adjuntos.
 - Título y botón **“Ir al mensaje”** para saltar al mensaje original.
 
-Los enlaces del mensaje original se copian al texto del post (hasta 3) para que Discord genere su **vista previa nativa**: en YouTube, Vimeo, TikTok o Twitch aparece el reproductor con botón de play directamente en el fireboard. El contador vive en el texto y las actualizaciones solo editan ese texto, así la tarjeta de vídeo no se pierde al subir o bajar reacciones.
+Los videos solo se re-suben si caben en `FIREBOARD_MAX_VIDEO_MB` (10 MB por defecto, `0` lo desactiva) y en el límite de subida del servidor. Si no caben o falla la subida, el post se publica igualmente y el video queda como enlace en el campo **Adjuntos**.
 
-Los enlaces envueltos en `<...>` o dentro de bloques de código se respetan y no se despliegan, porque así lo pidió el autor del mensaje.
+Los enlaces del mensaje original también se copian al texto del post (hasta 3) para que Discord intente generar su vista previa nativa. El contador vive en el texto y las actualizaciones solo editan ese texto, así que el video y las tarjetas no se pierden al subir o bajar reacciones.
+
+Los enlaces envueltos en `<...>` o dentro de bloques de código se respetan y no se copian, porque así lo pidió el autor del mensaje.
 
 Reglas:
 
@@ -75,9 +78,10 @@ Reglas:
 FIREBOARD_CHANNEL_ID=1582603665342992516
 FIREBOARD_THRESHOLD=4
 FIREBOARD_EMOJI=🔥
+FIREBOARD_MAX_VIDEO_MB=10
 ```
 
-Permisos del bot en el canal del fireboard: **Ver canal**, **Enviar mensajes**, **Insertar enlaces** y **Leer historial**. En los canales de origen necesita **Ver canal** y **Leer historial**.
+Permisos del bot en el canal del fireboard: **Ver canal**, **Enviar mensajes**, **Insertar enlaces**, **Adjuntar archivos** y **Leer historial**. En los canales de origen necesita **Ver canal** y **Leer historial**.
 
 
 ## Configuración
@@ -125,7 +129,7 @@ Pasos:
    - `OWNER_IDS` (para `/escanear`)
    - `PING_ALLOWED` (usuarios que pueden usar `!ping`, además del dueño)
    - `FIREBOARD_CHANNEL_ID` (canal del fireboard; vacío lo desactiva)
-   - `FIREBOARD_THRESHOLD`, `FIREBOARD_EMOJI` (opcionales, por defecto `4` y `🔥`)
+   - `FIREBOARD_THRESHOLD`, `FIREBOARD_EMOJI`, `FIREBOARD_MAX_VIDEO_MB` (opcionales, por defecto `4`, `🔥` y `10`)
    - `ANNOUNCE_EVERY`, `TOP_LIMIT`, `IGNORE_ACCENTS`, `ALLOWED_CHANNEL_IDS` (opcionales)
 4. Inicia el deployment y revisa la consola: debe instalar `requirements.txt`, crear `data/word_counts.db` y mostrar `Bot conectado como ...`.
 5. Descarga el archivo `data/word_counts.db` de vez en cuando como copia de seguridad.

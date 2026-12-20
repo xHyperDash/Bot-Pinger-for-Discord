@@ -25,6 +25,7 @@ from src.fireboard import (
     count_fire_reactions,
     extract_preview_urls,
     is_fire_emoji,
+    select_video_attachment,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ _REMOVE_BULK_DAYS = 13
 _MENTION_RE = re.compile(r"^<@!?(\d+)>$")
 
 _FIREBOARD_DEBOUNCE_SECONDS = 2.0
+_FIREBOARD_VIDEO_TIMEOUT = 60.0
 
 # Callback used while scanning a channel: receives the messages scanned, the
 # occurrences found so far in that channel and an approximate channel progress
@@ -596,10 +598,6 @@ class WordCounterBot(commands.Bot):
             if board_channel.guild.id != guild_id:
                 return
 
-            embed = build_fireboard_embed(
-                message,
-                emoji=self.config.fireboard_emoji,
-            )
             content = build_fireboard_content(
                 reaction_count,
                 extract_preview_urls(message),
@@ -609,12 +607,12 @@ class WordCounterBot(commands.Bot):
 
             if post is None:
                 await self._publish_fireboard_message(
+                    message,
                     message_id,
                     guild_id,
                     channel_id,
                     board_channel,
                     content,
-                    embed,
                     view,
                     reaction_count,
                 )
@@ -629,12 +627,12 @@ class WordCounterBot(commands.Bot):
                 await board_message.edit(content=content)
             except discord.NotFound:
                 await self._publish_fireboard_message(
+                    message,
                     message_id,
                     guild_id,
                     channel_id,
                     board_channel,
                     content,
-                    embed,
                     view,
                     reaction_count,
                 )
@@ -650,29 +648,94 @@ class WordCounterBot(commands.Bot):
                 self.db.update_fireboard_count, message_id, reaction_count
             )
 
+    def _fireboard_video_limit(self, guild: discord.Guild | None) -> int:
+        cap_mb = self.config.fireboard_max_video_mb
+        if cap_mb <= 0:
+            return 0
+        guild_limit = getattr(guild, "filesize_limit", None)
+        if not isinstance(guild_limit, int) or guild_limit <= 0:
+            guild_limit = 10 * 1024 * 1024
+        return min(cap_mb * 1024 * 1024, guild_limit)
+
+    async def _download_fireboard_video(
+        self, attachment: discord.Attachment
+    ) -> discord.File | None:
+        try:
+            return await asyncio.wait_for(
+                attachment.to_file(), timeout=_FIREBOARD_VIDEO_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Se agotó el tiempo descargando el video %s del fireboard",
+                attachment.filename,
+            )
+        except discord.HTTPException:
+            logger.exception(
+                "No se pudo descargar el video %s para el fireboard",
+                attachment.filename,
+            )
+        return None
+
+    async def _send_fireboard_post(
+        self,
+        board_channel: discord.TextChannel,
+        content: str,
+        embed: discord.Embed,
+        view: discord.ui.View,
+        file: discord.File | None,
+    ) -> discord.Message | None:
+        try:
+            return await board_channel.send(
+                content=content,
+                embed=embed,
+                view=view,
+                file=file,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            logger.exception("No se pudo publicar en el fireboard")
+            return None
+
     async def _publish_fireboard_message(
         self,
+        message: discord.Message,
         message_id: int,
         guild_id: int,
         channel_id: int,
         board_channel: discord.TextChannel,
         content: str,
-        embed: discord.Embed,
         view: discord.ui.View,
         reaction_count: int,
     ) -> None:
-        try:
-            board_message = await board_channel.send(
-                content=content,
-                embed=embed,
-                view=view,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.HTTPException:
-            logger.exception(
-                "No se pudo publicar el mensaje %s en el fireboard",
+        video = select_video_attachment(
+            message, self._fireboard_video_limit(board_channel.guild)
+        )
+        video_file = None
+        if video is not None:
+            video_file = await self._download_fireboard_video(video)
+            if video_file is None:
+                video = None
+
+        embed = build_fireboard_embed(
+            message,
+            emoji=self.config.fireboard_emoji,
+            skip_attachment=video,
+        )
+        board_message = await self._send_fireboard_post(
+            board_channel, content, embed, view, video_file
+        )
+        if board_message is None and video_file is not None:
+            logger.warning(
+                "Reintentando publicar el mensaje %s sin el video adjunto",
                 message_id,
             )
+            embed = build_fireboard_embed(
+                message, emoji=self.config.fireboard_emoji
+            )
+            board_message = await self._send_fireboard_post(
+                board_channel, content, embed, view, None
+            )
+        if board_message is None:
             return
 
         await asyncio.to_thread(
